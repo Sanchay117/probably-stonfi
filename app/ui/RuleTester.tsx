@@ -151,7 +151,7 @@ export default function RuleTester({
 
           <p className="result-now">
             <span className="k">Right now</span>
-            <strong>{nowLabel}</strong> ({Math.round(result.now.prob * 100)}% sure) — {result.now.reason}
+            <strong>{nowLabel}</strong> ({Math.round(result.now.prob * 100)}% sure): {result.now.reason}
           </p>
         </div>
       )}

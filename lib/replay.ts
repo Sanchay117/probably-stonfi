@@ -277,7 +277,7 @@ export function runReplay(
         moveTimestamps.push(h.t);
         reason = "No pools pass your rule; stepped out to hold tokens.";
       } else {
-        reason = "Staying out — no pools match your current rule.";
+        reason = "Staying out: no pools match your current rule.";
       }
     } else if (brakeTripped && !policy.stayIn) {
       if (currentArm !== "out") {
@@ -290,7 +290,7 @@ export function runReplay(
         moveTimestamps.push(h.t);
         reason = `Pair/GRAM moved ${relevantMovePct.toFixed(2)}% in an hour (above your ${policy.sitOutIfHourMovePct}% brake); exited to sit out.`;
       } else {
-        reason = `Sitting out — pair/GRAM moved ${relevantMovePct.toFixed(2)}% (brake ${policy.sitOutIfHourMovePct}%).`;
+        reason = `Sitting out: pair/GRAM moved ${relevantMovePct.toFixed(2)}% (brake ${policy.sitOutIfHourMovePct}%).`;
       }
     } else if (bestArm === "out" && !policy.stayIn) {
       if (currentArm !== "out" && bestProb >= policy.confidenceMin && movesLast24h < policy.maxMovesPerDay) {
@@ -305,7 +305,7 @@ export function runReplay(
       } else if (currentArm === "out") {
         reason = `Sitting out (${Math.round(bestProb * 100)}% sure holding beats all allowed pools).`;
       } else {
-        reason = `Held ${poolById[currentArm].label} — not sure enough (${Math.round(bestProb * 100)}%) to pay exit costs yet.`;
+        reason = `Held ${poolById[currentArm].label}: not sure enough (${Math.round(bestProb * 100)}%) to pay exit costs yet.`;
       }
     } else if (bestArm !== currentArm) {
       const canSwitch =
@@ -328,8 +328,8 @@ export function runReplay(
         const failed = checks.filter((c) => !c.passed).map((c) => c.name);
         reason =
           currentArm === "out"
-            ? `Stayed out — ${poolById[bestArm]?.label || bestArm} missed ${failed.join(", ")}.`
-            : `Stayed in ${poolById[currentArm].label} — switching to ${poolById[bestArm]?.label || bestArm} missed ${failed.join(", ")}.`;
+            ? `Stayed out: ${poolById[bestArm]?.label || bestArm} missed ${failed.join(", ")}.`
+            : `Stayed in ${poolById[currentArm].label}: switching to ${poolById[bestArm]?.label || bestArm} missed ${failed.join(", ")}.`;
       }
     } else {
       reason =

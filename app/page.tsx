@@ -303,7 +303,7 @@ export default function Page() {
           <li style={{ ["--i" as string]: 2 }}>
             <h3>Ask how sure</h3>
             <p>
-              Draws 4,000 times from those beliefs — sitting out ($0.00/hr) included — and counts how often each place
+              Draws 4,000 times from those beliefs (sitting out at $0.00/hr included) and counts how often each place
               comes out best. That share is the percentage shown above.
             </p>
           </li>

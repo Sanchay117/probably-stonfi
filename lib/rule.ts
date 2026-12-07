@@ -193,7 +193,7 @@ export const RULE_PRESETS: Array<{ label: string; rule: string }> = [
     rule: DEFAULT_POLICY_RULE,
   },
   {
-    label: "No farms — real swap fees only",
+    label: "No farms, real swap fees only",
     rule: "Ignore farm rewards, real swap fees only, TVL at least $100k, sit out if any pool moves more than 6% in an hour, at most 1 move a day, $1,000.",
   },
   {
