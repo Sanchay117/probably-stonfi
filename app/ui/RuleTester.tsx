@@ -3,13 +3,14 @@
 import { useState } from "react";
 import type { ReplayResult } from "@/lib/types";
 import { RULE_PRESETS } from "@/lib/rule";
+import { useTween } from "./Motion";
 
 function Sparkline({ base, you }: { base: number[]; you: number[] }) {
   const all = [...base, ...you, 0];
   const min = Math.min(...all);
   const max = Math.max(...all);
   const span = Math.max(1, max - min);
-  const w = 300;
+  const w = 320;
   const h = 88;
   const pad = 8;
 
@@ -25,10 +26,10 @@ function Sparkline({ base, you }: { base: number[]; you: number[] }) {
   const zeroY = h - pad - ((0 - min) / span) * (h - pad * 2);
 
   return (
-    <svg viewBox={`0 0 ${w} ${h}`} style={{ width: "100%", height: "auto", display: "block" }}>
-      <line x1={pad} x2={w - pad} y1={zeroY} y2={zeroY} stroke="#6f8083" strokeWidth="1" opacity="0.5" />
-      <path d={toPath(base)} fill="none" stroke="#6f8083" strokeWidth="1.75" strokeDasharray="4 4" />
-      <path d={toPath(you)} fill="none" stroke="#0088cc" strokeWidth="2.4" strokeLinejoin="round" />
+    <svg viewBox={`0 0 ${w} ${h}`} className="spark" aria-hidden="true">
+      <line x1={pad} x2={w - pad} y1={zeroY} y2={zeroY} className="spark-zero" opacity="0.45" />
+      <path d={toPath(base)} className="spark-base" />
+      <path d={toPath(you)} className="spark-you" />
     </svg>
   );
 }
@@ -43,13 +44,16 @@ export default function RuleTester({
   const [ruleText, setRuleText] = useState(initial.policy.rule);
   const [result, setResult] = useState<ReplayResult>(initial);
   const [busy, setBusy] = useState(false);
+  const [touched, setTouched] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const shownTotal = useTween(result.agentTotalUsd, 650);
   const baseSeries = initial.series.agent.filter((_, i) => i % 4 === 0 || i === initial.series.agent.length - 1);
   const youSeries = result.series.agent.filter((_, i) => i % 4 === 0 || i === result.series.agent.length - 1);
 
   async function runRule(nextRule: string) {
     setRuleText(nextRule);
+    setTouched(true);
     setBusy(true);
     setError(null);
     try {
@@ -69,10 +73,13 @@ export default function RuleTester({
   }
 
   const nowLabel = result.now.arm === "out" ? "Sit out (hold tokens)" : poolLabels[result.now.arm] || result.now.arm;
-  const usdStr = `${result.agentTotalUsd >= 0 ? "+" : "-"}$${Math.abs(result.agentTotalUsd).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const usdStr = `${shownTotal >= 0 ? "+" : "−"}$${Math.abs(shownTotal).toLocaleString("en-US", {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })}`;
 
   return (
-    <div className="stage">
+    <>
       <form
         className="glass prompt"
         onSubmit={(e) => {
@@ -81,23 +88,24 @@ export default function RuleTester({
         }}
       >
         <textarea
-          rows={2}
+          rows={1}
           value={ruleText}
           onChange={(e) => setRuleText(e.target.value)}
-          placeholder="Try a rule: 'Ignore farms, real swap fees only, $2,500' or 'Only weighted or stableswap pools'"
+          placeholder="Write your rule, e.g. 'Ignore farms, real swap fees only, $1,000'"
           aria-label="Plain-English LP rule"
         />
         <button type="submit" className="go" disabled={busy}>
-          {busy ? "Replaying…" : "Test rule"}
+          {busy ? "Replaying…" : "Try rule"}
         </button>
       </form>
 
       <div className="chips">
-        {RULE_PRESETS.map((p) => (
+        {RULE_PRESETS.map((p, i) => (
           <button
             key={p.label}
             type="button"
-            className={`chip ${ruleText.trim() === p.rule.trim() ? "is-active" : ""}`}
+            style={{ ["--i" as string]: i }}
+            className={`chip glass ${touched && ruleText.trim() === p.rule.trim() ? "is-active" : ""}`}
             onClick={() => runRule(p.rule)}
             disabled={busy}
           >
@@ -107,44 +115,46 @@ export default function RuleTester({
       </div>
 
       {error && (
-        <div className="glass result" style={{ color: "var(--bad)" }}>
-          {error}
+        <div className="glass result result-err">
+          <p>{error}</p>
         </div>
       )}
 
-      <div className="glass result">
-        <p className="result-read">
-          <span className="tag">Read as</span>
-          {result.understood}
-        </p>
-        {result.ignored.length > 0 && (
-          <p className="card-sub" style={{ marginTop: 6 }}>
-            <span className="tag tag-bad">Not supported</span>
-            Ignored: {result.ignored.join(", ")}
+      {touched && !error && (
+        <div className={`glass result${busy ? " is-busy" : ""}`}>
+          <p className="result-read">
+            <span className="tag">Read as</span>
+            {result.understood}
           </p>
-        )}
-
-        <div className="result-main">
-          <div>
-            <p className={`result-num ${result.agentTotalUsd >= 0 ? "pos" : "neg"}`}>{usdStr}</p>
-            <p className="result-sub">
-              net vs holding over {result.hoursEvaluated} real hours ({result.moves} move{result.moves === 1 ? "" : "s"},{" "}
-              {result.hoursOut}h sitting out) on ${result.policy.capitalUsd.toLocaleString("en-US")}.
+          {result.ignored.length > 0 && (
+            <p className="result-ignored">
+              <span className="tag tag-bad">Not supported</span>
+              Ignored: {result.ignored.join(", ")}
             </p>
-          </div>
-          <div>
-            <Sparkline base={baseSeries} you={youSeries} />
-            <p className="k" style={{ textAlign: "right", marginTop: 4 }}>
-              Blue: your rule · Dashed: default rule
-            </p>
-          </div>
-        </div>
+          )}
 
-        <div className="result-now">
-          <span className="tag tag-teal">Right now</span>
-          <strong>{nowLabel}</strong> ({Math.round(result.now.prob * 100)}% sure) — {result.now.reason}
+          <div className="result-main">
+            <div>
+              <p className={`result-num ${result.agentTotalUsd >= 0 ? "pos" : "neg"}`}>{usdStr}</p>
+              <p className="result-sub">
+                over holding on ${result.policy.capitalUsd.toLocaleString("en-US")} across {result.hoursEvaluated} real
+                hours ({result.moves} move{result.moves === 1 ? "" : "s"}, {result.hoursOut}h sitting out).
+              </p>
+            </div>
+            <div>
+              <Sparkline base={baseSeries} you={youSeries} />
+              <p className="k" style={{ textAlign: "right", marginTop: 4 }}>
+                Teal: your rule · Dashed: default
+              </p>
+            </div>
+          </div>
+
+          <p className="result-now">
+            <span className="k">Right now</span>
+            <strong>{nowLabel}</strong> ({Math.round(result.now.prob * 100)}% sure) — {result.now.reason}
+          </p>
         </div>
-      </div>
-    </div>
+      )}
+    </>
   );
 }

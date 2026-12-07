@@ -76,6 +76,8 @@ export type CheckResult = {
   detail: string;
 };
 
+export type PeakTuple = [id: string, prob: number, meanHourlyUsd: number, stderrHourlyUsd: number];
+
 export type DecisionRow = {
   t: number;
   arm: string; // pool id or "out"
@@ -83,6 +85,7 @@ export type DecisionRow = {
   bestArm: string;
   prob: number;
   probs: Record<string, number>;
+  top: PeakTuple[];
   hourEdgeUsd: number;
   cumEdgeUsd: number;
   gramMovePct: number;
@@ -114,6 +117,7 @@ export type PoolBreakdown = {
   periodPriceChangePct: number;
   probNow: number;
   meanHourlyEdgeUsd: number;
+  stderrHourlyEdgeUsd: number;
 };
 
 export type ReplayResult = {

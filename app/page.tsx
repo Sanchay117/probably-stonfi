@@ -1,11 +1,15 @@
+import Range from "./ui/Range";
 import RuleTester from "./ui/RuleTester";
-import ReplayChart from "./ui/ReplayChart";
+import ReplayChart, { type ChartSeries } from "./ui/ReplayChart";
 import OmnistonEntry from "./ui/OmnistonEntry";
+import SureBars from "./ui/SureBars";
+import { InView } from "./ui/Motion";
 import { DEFAULT_POLICY_RULE, parsePlainRule } from "@/lib/rule";
 import { runReplay } from "@/lib/replay";
 import { curveShortName } from "@/lib/stonfi-math";
 import { fmtCompactUsd, fmtPct, fmtUsd, snapshot } from "@/lib/snapshot";
 
+const REPO = "https://github.com/Sanchay117/probably-stonfi";
 const PRIOR_PROOF = "https://probably-lp-agent-wheat.vercel.app";
 const PRIOR_REPO = "https://github.com/Sanchay117/probably-lp-agent";
 
@@ -14,148 +18,156 @@ export default function Page() {
   const replay = runReplay(snapshot, def.policy, def.understood, def.ignored);
 
   const poolLabels: Record<string, string> = Object.fromEntries(snapshot.pools.map((p) => [p.id, p.label]));
-  const nowLabel = replay.now.arm === "out" ? "Sit out" : poolLabels[replay.now.arm] || replay.now.arm;
+  const nowName = replay.now.arm === "out" ? "nowhere. It sits out" : poolLabels[replay.now.arm] || replay.now.arm;
+  const nowEdgeHourly =
+    replay.now.arm === "out"
+      ? 0
+      : replay.breakdown.find((b) => b.id === replay.now.arm)?.meanHourlyEdgeUsd ?? 0;
 
-  // Also compute the tight-brake over-trading contrast on the exact same real data
   const overtradeRule = parsePlainRule(
     "Sit out if any pool moves more than 2.5% in an hour, TVL at least $100k, at most 3 moves a day, $1,000.",
     snapshot.pools,
   );
   const overtrade = runReplay(snapshot, overtradeRule.policy, overtradeRule.understood, overtradeRule.ignored);
 
-  const outIndices: number[] = [];
-  replay.recentLog.slice().reverse(); // keep recentLog intact
-  // Compute out indices directly from series length vs hoursByArm by checking decision rows via re-derivation:
-  // Use full series timestamps from replay.series
-  const chartSeries = [
-    { id: "agent", label: "Probably (V2 rule)", color: "#0f1d1f", values: replay.series.agent },
-    { id: "storm-gram", label: "STORM/GRAM (CPI + Farm)", color: "#0088cc", values: replay.series.pools["storm-gram"] || [], dashed: true },
-    { id: "gram-tston", label: "GRAM/tsTON (WStable)", color: "#1f7a4c", values: replay.series.pools["gram-tston"] || [], dashed: true },
-    { id: "usdt-gram", label: "USD₮/GRAM (Flagship CPI)", color: "#3955e6", values: replay.series.pools["usdt-gram"] || [], dashed: true },
-    { id: "usdt-tston", label: "USD₮/tsTON (CPI)", color: "#b23a1e", values: replay.series.pools["usdt-tston"] || [], dashed: true },
+  const chartSeries: ChartSeries[] = [
+    { id: "agent", label: "Probably (default rule)", color: "#00897b", values: replay.series.agent, hero: true },
+    { id: "storm-gram", label: "STORM/GRAM", color: "#5146e0", values: replay.series.pools["storm-gram"] || [] },
+    { id: "gram-tston", label: "GRAM/tsTON (WStable)", color: "#6fae2f", values: replay.series.pools["gram-tston"] || [] },
+    { id: "usdt-gram", label: "USD₮/GRAM", color: "#44575a", values: replay.series.pools["usdt-gram"] || [], faint: true },
+    { id: "usdt-tston", label: "USD₮/tsTON", color: "#b23a1e", values: replay.series.pools["usdt-tston"] || [], faint: true },
   ];
 
-  // Mark hours where agent cumulative value stayed completely flat (sitting out)
+  // Contiguous sitting-out spans (where agent cumulative edge stays flat)
+  const outSpans: [number, number][] = [];
   for (let i = 1; i < replay.series.agent.length; i++) {
-    if (replay.series.agent[i] === replay.series.agent[i - 1]) outIndices.push(i);
+    if (replay.series.agent[i] !== replay.series.agent[i - 1]) continue;
+    const t = replay.series.t[i];
+    const last = outSpans[outSpans.length - 1];
+    if (last && last[1] === t) last[1] = t + 3600;
+    else outSpans.push([t, t + 3600]);
   }
 
   const usdePool = replay.breakdown.find((b) => b.id === "usde-usdt");
   const evaaPool = replay.breakdown.find((b) => b.id === "evaa-usdt");
   const stonPool = replay.breakdown.find((b) => b.id === "ston-usdt");
-
-  // Probability bars sorted highest first
-  const probEntries = Object.entries(replay.now.probs)
-    .map(([arm, p]) => ({
-      arm,
-      label: arm === "out" ? "Sit out (hold tokens)" : poolLabels[arm] || arm,
-      p,
-    }))
-    .sort((a, b) => b.p - a.p);
+  const stormPool = replay.breakdown.find((b) => b.id === "storm-gram");
 
   const poolChoices = snapshot.pools.map((p) => ({
     id: p.id,
     label: p.label,
     curveLabel: curveShortName(p.curve, p.w0),
   }));
-
   const defaultEntryPool = replay.now.arm !== "out" ? replay.now.arm : "usdt-gram";
+
   const fmtDate = (sec: number) =>
     new Date(sec * 1000).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
+  const fmtHour = (sec: number) =>
+    new Date(sec * 1000).toLocaleString("en-US", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false, timeZone: "UTC" }) + " UTC";
 
   return (
     <main>
       <header className="top">
-        <a href="#" className="wordmark">
-          Probably <span className="wordmark-badge">STON.fi V2 + Omniston</span>
-        </a>
+        <a href="#" className="wordmark">Probably</a>
         <nav>
           <a href="#replay">Replay</a>
-          <a href="#omniston">Omniston Live</a>
-          <a href="#decides">How it decides</a>
-          <a href="#scope">Grant Scope</a>
-          <a href="/api/mcp" target="_blank" rel="noreferrer">MCP</a>
+          <a href="#omniston">Omniston</a>
+          <a href="#log">Log</a>
+          <a href="#how">How it decides</a>
+          <a href="#honest">Honest</a>
+          <a href={REPO} target="_blank" rel="noreferrer">Code</a>
         </nav>
       </header>
 
       <section className="hero">
-        <p className="eyebrow">
-          Option B Grant Prototype · Live STON.fi V2 Data ({snapshot.pools.length} Pools, All 4 V2 Curves)
+        <p className="eyebrow rise" style={{ ["--d" as string]: 0 }}>
+          An LP advisor for STON.fi V2 + Omniston on TON
         </p>
-        <h1 className="h1">
-          <span className="q">Where should your STON.fi liquidity sit this hour?</span>
-          <span className="accent">{nowLabel}</span>
-        </h1>
-        <div className="sure">
-          <span>{Math.round(replay.now.prob * 100)}% sure</span>
-          <span>GRAM ${snapshot.gramPriceUsd.toFixed(4)}</span>
-          <span>Measured V2 move gas ~${snapshot.measuredMoveGasUsd.toFixed(2)}</span>
-          <span>Non-custodial</span>
+        <div className="rise" style={{ ["--d" as string]: 1 }}>
+          <h1 className="h1">
+            <span className="q">Where should $1,000 of liquidity sit this hour?</span>
+            <span className="accent">Probably {nowName}.</span>
+          </h1>
+          <p className="sure">
+            <span className="sure-row">
+              <span>{Math.round(replay.now.prob * 100)}% sure it&apos;s the best place</span>
+              {replay.now.arm !== "out" && <span>about {fmtUsd(nowEdgeHourly, 3)} an hour over holding</span>}
+            </span>
+            <span className="sure-row">
+              <span>replay on 8 live STON.fi V2 pools, {fmtHour(replay.now.t)}</span>
+              <span>GRAM ${snapshot.gramPriceUsd.toFixed(4)} · V2 move gas ~${snapshot.measuredMoveGasUsd.toFixed(2)}</span>
+            </span>
+          </p>
         </div>
-        <p className="lead">
-          Scores 8 live STON.fi V2 pools across CPI, Weighted, and Stableswap curves on real hourly swaps, models active
-          farms and STON.fi&apos;s exact $100 ILP cap, obeys your plain-English rule, and quotes live cross-chain entry
-          through Omniston.
+        <p className="lead rise" style={{ ["--d" as string]: 2 }}>
+          It reads 8 STON.fi V2 pools across all four curves (CPI, Weighted, WStable, Stableswap), learns which pool
+          pays more than just holding the tokens, and moves only when it&apos;s sure. You set the rule.
         </p>
-
-        <RuleTester initial={replay} poolLabels={poolLabels} />
+        <div className="stage rise" style={{ ["--d" as string]: 3 }}>
+          <RuleTester initial={replay} poolLabels={poolLabels} />
+        </div>
+        <div className="rise" style={{ ["--d" as string]: 4 }}>
+          <Range top={replay.now.top} labels={poolLabels} />
+        </div>
       </section>
 
       <section className="band" id="replay">
         <div className="wrap">
           <p className="eyebrow">
-            Out-of-sample replay · {fmtDate(replay.startT)} to {fmtDate(replay.endT)} ({replay.hoursEvaluated} real hours)
+            Replay on {replay.hoursEvaluated + replay.warmupHours} real hourly mainnet candles · 8 STON.fi V2 pools
           </p>
-          <h2>Honest pool-vs-hold math on STON.fi V2.</h2>
+          <h2>Twelve days it had never seen.</h2>
           <p className="section-lead">
-            Warmed up on the prior {replay.warmupHours} hours of real TON mainnet pool data, then evaluated hour by hour
-            under: <q>{replay.policy.rule}</q>
+            Its beliefs warmed up on the first {replay.warmupHours} hours of real TON mainnet pool data. Then it ran from{" "}
+            {fmtDate(replay.startT)} to {fmtDate(replay.endT)}, deciding each hour under the default V2 rule:{" "}
+            <q>{replay.policy.rule}</q>
           </p>
-
           <div className="stats">
             <div className="stat stat-hero">
-              <p className={`stat-v ${replay.agentTotalUsd >= 0 ? "pos" : ""}`}>{fmtUsd(replay.agentTotalUsd)}</p>
-              <p className="stat-l">per $1,000 over simply holding the same tokens</p>
+              <p className="stat-v">{fmtUsd(replay.agentTotalUsd)}</p>
+              <p className="stat-l">per $1,000 over holding the same tokens</p>
             </div>
             <div className="stat">
               <p className="stat-v">{replay.moves}</p>
-              <p className="stat-l">
-                moves in {replay.hoursEvaluated}h ({replay.hoursOut}h sitting out)
-              </p>
+              <p className="stat-l">moves in {replay.hoursEvaluated} hours</p>
+            </div>
+            <div className="stat">
+              <p className="stat-v">{replay.hoursByArm["storm-gram"] ?? 0} h</p>
+              <p className="stat-l">in STORM/GRAM; {replay.hoursOut} h sitting out during sharp spikes</p>
             </div>
             <div className="stat">
               <p className="stat-v">{fmtUsd(overtrade.agentTotalUsd)}</p>
-              <p className="stat-l">
-                same pools with a tight 2.5% brake ({overtrade.moves} churn moves destroyed the edge)
-              </p>
-            </div>
-            <div className="stat">
-              <p className="stat-v">4 curves</p>
-              <p className="stat-l">CPI 50/50 · Weighted 25/75 · WStable 25/75 · Stableswap</p>
+              <p className="stat-l">with a tight 2.5% brake ({overtrade.moves} churn moves killed the edge)</p>
             </div>
           </div>
 
-          <ReplayChart t={replay.series.t} series={chartSeries} outIndices={outIndices} />
+          <ReplayChart t={replay.series.t} series={chartSeries} outSpans={outSpans} />
+
+          <p className="note">
+            The best liquid static pool in hindsight (TVL ≥ $100k), STORM/GRAM the whole time, made{" "}
+            {fmtUsd(stormPool?.edgeUsd ?? 0)}. Nobody knew that on {fmtDate(replay.startT)}. Probably found it from live
+            pool volume, active farm rates, and V2 costs alone, paid measured single-sided entry costs, and stepped out
+            when volatility tripped the 6% brake. Shaded hours: sitting out.
+          </p>
 
           <div className="split">
             <div className="card">
-              <h3>Where the money came from (per $1,000)</h3>
+              <h3>Where the money came from</h3>
               <p className="card-sub">
-                Live TVL, fee tiers, and operational farm APYs from <code>api.ston.fi</code> combined with real hourly
-                price &amp; volume candles. Click any pool to inspect on STON.fi.
+                Per $1,000, {fmtDate(replay.startT)} to {fmtDate(replay.endT)}. Live TVL, fee bps, operational farms, and
+                single-sided V2 entry costs from <code>api.ston.fi</code>.
               </p>
               <div className="table-scroll">
                 <table className="money">
                   <thead>
                     <tr>
                       <th>STON.fi V2 Pool</th>
-                      <th>TVL</th>
                       <th>Over holding</th>
                       <th>Swap fees</th>
                       <th>Farm</th>
                       <th>ILP</th>
-                      <th>Price moves (IL)</th>
-                      <th>Entry cost</th>
+                      <th>Price moves</th>
+                      <th>Entry</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -163,21 +175,20 @@ export default function Page() {
                       <tr key={b.id}>
                         <td>
                           <a href={`https://app.ston.fi/pools/${b.address}`} target="_blank" rel="noreferrer">
-                            <strong>{b.label}</strong>
+                            {b.label}
                           </a>
                           <span className="pool-sub">
-                            {curveShortName(b.curve, b.w0)} · {b.lpFeeBps}+{b.protocolFeeBps} bps
-                            {b.farmApy > 0 ? ` · Farm ${fmtPct(b.farmApy, 0)}` : ""}
-                            {b.hasIlp ? ` · ILP ≤${b.ilpEffectiveCapPct}%` : ""}
+                            {curveShortName(b.curve, b.w0)} · {fmtCompactUsd(b.tvlUsd)} · {b.lpFeeBps}+{b.protocolFeeBps} bps
                           </span>
                         </td>
-                        <td>{fmtCompactUsd(b.tvlUsd)}</td>
-                        <td className={b.edgeUsd >= 0 ? "pos" : "neg"}>{fmtUsd(b.edgeUsd)}</td>
-                        <td>{fmtUsd(b.feesUsd)}</td>
-                        <td>{b.farmUsd > 0 ? fmtUsd(b.farmUsd) : "$0.00"}</td>
-                        <td>{b.ilpOffsetUsd > 0 ? fmtUsd(b.ilpOffsetUsd) : "$0.00"}</td>
-                        <td className={b.ilUsd < -1 ? "neg" : ""}>{fmtUsd(b.ilUsd)}</td>
-                        <td>{fmtUsd(-b.entryCostUsd)}</td>
+                        <td data-label="Over holding" className={b.edgeUsd >= 0 ? "pos" : "neg"}>
+                          {fmtUsd(b.edgeUsd)}
+                        </td>
+                        <td data-label="Swap fees">{fmtUsd(b.feesUsd)}</td>
+                        <td data-label="Farm">{b.farmUsd > 0 ? fmtUsd(b.farmUsd) : "$0.00"}</td>
+                        <td data-label="ILP">{b.ilpOffsetUsd > 0 ? fmtUsd(b.ilpOffsetUsd) : "$0.00"}</td>
+                        <td data-label="Price moves">{fmtUsd(b.ilUsd)}</td>
+                        <td data-label="Entry">{fmtUsd(-b.entryCostUsd)}</td>
                       </tr>
                     ))}
                   </tbody>
@@ -193,27 +204,24 @@ export default function Page() {
               <h3>Three traps hiding behind STON.fi APY banners.</h3>
               {usdePool && (
                 <p>
-                  <strong>1. Zero-fee pool ({usdePool.label}):</strong> Holds{" "}
-                  <strong>{fmtCompactUsd(usdePool.tvlUsd)} TVL</strong>, yet its V2 config sets{" "}
-                  <code>lp_fee = 0 bps</code> (100% of the 1 bps fee goes to protocol). LPs earn{" "}
-                  <strong>$0.00</strong> and lose entry gas. Probably skips it automatically.
+                  <strong>{usdePool.label}</strong> holds <strong>{fmtCompactUsd(usdePool.tvlUsd)}</strong> in TVL, yet
+                  its V2 config sets <code>lp_fee = 0 bps</code> (all 1 bps goes to protocol). LPs earn{" "}
+                  <strong>$0.00</strong> in swap fees.
                 </p>
               )}
               {evaaPool && (
                 <p>
-                  <strong>2. High-APY crash trap ({evaaPool.label}):</strong> Flashes{" "}
-                  <strong>{fmtPct(evaaPool.headlineApy30d, 0)} 30d APY</strong> on{" "}
-                  {fmtCompactUsd(evaaPool.tvlUsd)} TVL, while its price fell{" "}
-                  <strong>{evaaPool.periodPriceChangePct}%</strong> ({fmtUsd(evaaPool.ilUsd)} IL per $1,000). Our TVL
-                  filter excludes micro-cap volatility traps.
+                  <strong>{evaaPool.label}</strong> flashes <strong>{fmtPct(evaaPool.headlineApy30d, 0)} 30d APY</strong>{" "}
+                  on {fmtCompactUsd(evaaPool.tvlUsd)} TVL while dropping <strong>{evaaPool.periodPriceChangePct}%</strong>{" "}
+                  ({fmtUsd(evaaPool.ilUsd)} IL per $1,000).
                 </p>
               )}
               {stonPool && (
                 <p>
-                  <strong>3. The $100 ILP cap ({stonPool.label}):</strong> Official Impermanent Loss Protection covers
-                  up to 5.72% IL on <code>STON/USD₮ V2</code> only — capped at <strong>$100/user/month</strong>. At
-                  $1,000 it reimbursed {fmtUsd(stonPool.ilpOffsetUsd)}, but try the <em>$5,000 preset</em> above: the
-                  effective cap drops to <strong>2.00%</strong> and Probably advises sitting out.
+                  <strong>{stonPool.label}</strong> carries official ILP (up to 5.72% IL, capped at{" "}
+                  <strong>$100/user/month</strong>). It covered 100% ({fmtUsd(stonPool.ilpOffsetUsd)}) at $1,000, but try
+                  the <em>$5,000 preset</em> above: protection drops to <strong>2.00%</strong> and Probably tells you to
+                  sit out.
                 </p>
               )}
             </div>
@@ -222,80 +230,49 @@ export default function Page() {
       </section>
 
       <section className="wrap" id="omniston">
-        <p className="eyebrow">Live @ston-fi/omniston-sdk + STON.fi V2 Simulation</p>
+        <p className="eyebrow">Live @ston-fi/omniston-sdk + STON.fi V2 single-sided simulation</p>
         <h2>Fund any STON.fi pool from TON, Base, Arbitrum, or TRON.</h2>
         <p className="section-lead">
-          Users holding USDC on EVM or USDT on TRON shouldn&apos;t have to bridge manually just to enter a STON.fi pool.
-          Test a live Omniston RFQ quote (<code>wss://omni-ws.ston.fi</code>) chained directly into STON.fi V2
-          single-sided liquidity simulation below.
+          Holding USDC on EVM or USDT on TRON shouldn&apos;t mean bridging manually just to enter a STON.fi pool. Stream a
+          live Omniston RFQ quote (<code>wss://omni-ws.ston.fi</code>) chained into STON.fi V2{" "}
+          <code>simulateLiquidityProvision</code> below.
         </p>
-
         <OmnistonEntry pools={poolChoices} defaultPoolId={defaultEntryPool} />
       </section>
 
-      <section className="band" id="decides">
+      <section className="band" id="log">
         <div className="wrap">
-          <p className="eyebrow">Belief engine + 6-check safety gate</p>
-          <h2>How Probably decides every hour.</h2>
+          <p className="eyebrow">Hourly decision log &amp; belief breakdown</p>
+          <h2>Every hour, on the record.</h2>
           <p className="section-lead">
-            For each pool, a discounted Gaussian belief tracks recent hourly edge over holding (half-life ~23h). 2,000
-            seeded Monte Carlo draws estimate the probability each pool beats holding — and all 6 safety checks must
-            pass before suggesting a move.
+            Each hour Probably scores every allowed STON.fi V2 pool, draws 4,000 times from its beliefs, runs all six
+            safety checks, and records what it decided and why.
           </p>
-
           <div className="log-grid">
-            <div className="card sure-bars">
-              <p className="k">Current probability of being best</p>
-              <ul>
-                {probEntries.map((e) => (
-                  <li key={e.arm} className={e.arm === replay.now.arm ? "is-held" : ""}>
-                    <span className="sb-name">
-                      <span>{e.label}</span>
-                    </span>
-                    <div className="sb-bar">
-                      <span style={{ width: `${Math.max(1, Math.round(e.p * 100))}%` }} />
-                    </div>
-                    <span className="sb-p">{(e.p * 100).toFixed(1)}%</span>
-                  </li>
-                ))}
-              </ul>
-
-              <p className="k" style={{ marginTop: 22 }}>
-                6-check safety gate (latest hour)
-              </p>
-              <ul className="checks-list">
-                {replay.now.checks.map((c) => (
-                  <li key={c.name}>
-                    <span className={`chk-icon ${c.passed ? "chk-pass" : "chk-fail"}`}>
-                      {c.passed ? "PASS" : "STOP"}
-                    </span>
-                    <div>
-                      <strong>{c.name}</strong>
-                      <div style={{ fontSize: 13, color: "var(--ink-soft)" }}>{c.detail}</div>
-                    </div>
-                  </li>
-                ))}
-              </ul>
-            </div>
-
-            <div className="card">
-              <p className="k">Recent hourly decision log (most recent first)</p>
-              <ol className="log-list">
+            <SureBars
+              t={replay.now.t}
+              heldArm={replay.now.arm}
+              top={replay.now.top}
+              labels={poolLabels}
+              checks={replay.now.checks}
+            />
+            <div className="log">
+              <div className="log-head">
+                <p className="k">
+                  <span className="dot" aria-hidden="true" /> Replay {fmtDate(replay.startT)} to {fmtDate(replay.endT)}:
+                  latest hourly decisions, newest first
+                </p>
+              </div>
+              <ol>
                 {replay.recentLog.slice(0, 20).map((row) => (
                   <li key={row.t}>
-                    <div className="log-meta">
-                      <span>{new Date(row.t * 1000).toUTCString().slice(5, 22)} UTC</span>
-                      <span
-                        className={`tag ${
-                          row.action === "move" ? "tag-good" : row.action === "sit_out" ? "tag-bad" : ""
-                        }`}
-                      >
-                        {row.action}
-                      </span>
+                    <p className="log-meta">
+                      <span className={`chip-act act-${row.action}`}>{row.action.replace("_", " ")}</span>
+                      <span>{fmtHour(row.t)}</span>
                       <span>{row.arm === "out" ? "Sit out" : poolLabels[row.arm] || row.arm}</span>
                       <span>{Math.round(row.prob * 100)}% sure</span>
                       <span>cum {fmtUsd(row.cumEdgeUsd)}</span>
-                    </div>
+                    </p>
                     <p className="log-why">{row.reason}</p>
                   </li>
                 ))}
@@ -305,51 +282,94 @@ export default function Page() {
         </div>
       </section>
 
-      <section className="wrap" id="scope">
-        <p className="eyebrow">Transparency · Option B Prototype vs. Grant Milestones</p>
-        <h2>What is live today vs. what the grant funds.</h2>
-        <div className="card dd">
-          <div>
-            <span className="tag tag-good">Live right now in this prototype</span>
-            <ul>
-              <li>
-                <strong>Real STON.fi V2 data &amp; all 4 curves</strong>
-                Live TVL, fee bps, active farms, and V2 single-sided simulation from <code>api.ston.fi</code> paired
-                with 360 hours of real TON mainnet OHLCV candles.
-              </li>
-              <li>
-                <strong>Live Omniston RFQ quotes (4 chains)</strong>
-                Real WebSocket quotes from <code>wss://omni-ws.ston.fi</code> via <code>@ston-fi/omniston-sdk</code>{" "}
-                covering TON, Base, Arbitrum, and TRON TRC-20.
-              </li>
-              <li>
-                <strong>Interactive plain-English rule engine + MCP</strong>
-                Deterministic guardrail parser, exact $100 STON/USD₮ ILP cap math, and a live read-only JSON-RPC 2.0 MCP
-                endpoint at <code>/api/mcp</code>.
-              </li>
-            </ul>
-          </div>
+      <section className="wrap" id="how">
+        <p className="eyebrow">How it decides</p>
+        <h2>Five steps, every hour.</h2>
+        <InView as="ol" className="steps" amount={0.35}>
+          <li style={{ ["--i" as string]: 0 }}>
+            <h3>Score all four V2 curves</h3>
+            <p>
+              Reads live reserves, fee bps, and active farms from <code>api.ston.fi</code> across CPI 50/50, Weighted
+              25/75, WStable 25/75, and Stableswap pools, plus STON.fi&apos;s exact $100 STON/USD₮ ILP cap.
+            </p>
+          </li>
+          <li style={{ ["--i" as string]: 1 }}>
+            <h3>Keep a belief</h3>
+            <p>
+              For each pool, a discounted running average of hourly net edge over holding and how uncertain that average
+              is (half-life ~23h), so it spots when fees dry up or volatility spikes.
+            </p>
+          </li>
+          <li style={{ ["--i" as string]: 2 }}>
+            <h3>Ask how sure</h3>
+            <p>
+              Draws 4,000 times from those beliefs — sitting out ($0.00/hr) included — and counts how often each place
+              comes out best. That share is the percentage shown above.
+            </p>
+          </li>
+          <li style={{ ["--i" as string]: 3 }}>
+            <h3>Check six gates</h3>
+            <p>
+              Moves only if six checks pass: allowed by your rule &amp; TVL floor, calm 1h volatility brake, ≥65% sure,
+              positive edge vs holding, pays back measured V2 entry cost within 5 days, and under your daily move cap.
+            </p>
+          </li>
+          <li style={{ ["--i" as string]: 4 }}>
+            <h3>Quote &amp; enter via Omniston</h3>
+            <p>
+              Fetches a live RFQ quote from <code>wss://omni-ws.ston.fi</code> (TON, Base, Arbitrum, or TRON) paired with{" "}
+              <code>simulateLiquidityProvision</code> so users approve one clean non-custodial flow via TonConnect.
+            </p>
+          </li>
+        </InView>
+      </section>
 
-          <div>
-            <span className="tag tag-teal">Funded by STON.fi Builder Grant (M1–M3)</span>
-            <ul>
-              <li>
-                <strong>M1: Telegram Mini App + continuous live indexer</strong>
-                Automated hourly STON.fi V2 swap/price ingestion, TonConnect read-only LP position auditing, and native
-                Telegram WebApp UX.
-              </li>
-              <li>
-                <strong>M2: One-tap non-custodial execution</strong>
-                <code>@ston-fi/sdk</code> (<code>dexFactory</code>) single-sided V2 deposits/withdrawals via TonConnect
-                plus Omniston cross-chain order execution + <code>orderTrack()</code> with native{" "}
-                <code>integratorFeeUnits</code>.
-              </li>
-              <li>
-                <strong>M3: Telegram guardrail alert bot + open-source release</strong>
-                Scheduled rule notifications with 1-tap Mini App deep-links, documented MCP schemas, CI tests, and
-                public MIT repo.
-              </li>
-            </ul>
+      <section className="band" id="honest">
+        <div className="wrap">
+          <p className="eyebrow">What it does today, and what the grant funds</p>
+          <h2>The honest version.</h2>
+          <div className="dd card">
+            <div>
+              <h3 className="dd-h dd-yes">Live in this prototype</h3>
+              <ul>
+                <li>
+                  <strong>Real STON.fi V2 data across all 4 curves.</strong> Live pool parameters, operational farm APYs,
+                  and single-sided entry simulations from <code>api.ston.fi</code> paired with 360 real hourly TON
+                  mainnet candles.
+                </li>
+                <li>
+                  <strong>Live Omniston cross-chain RFQ quotes.</strong> Calls <code>wss://omni-ws.ston.fi</code> via{" "}
+                  <code>@ston-fi/omniston-sdk</code> across TON, Base, Arbitrum, and TRON TRC-20.
+                </li>
+                <li>
+                  <strong>Honest plain-English rules + MCP.</strong> Deterministic guardrail parser, exact $100 STON/USD₮
+                  ILP cap math, and a live read-only MCP endpoint at{" "}
+                  <a href="/api/mcp" target="_blank" rel="noreferrer">
+                    <code>/api/mcp</code>
+                  </a>
+                  .
+                </li>
+              </ul>
+            </div>
+            <div>
+              <h3 className="dd-h dd-no">Doesn&apos;t yet (Grant M1–M3)</h3>
+              <ul>
+                <li>
+                  <strong>Hold or move your funds.</strong> Never asks for private keys. Milestone 2 wires non-custodial
+                  TonConnect signing for <code>@ston-fi/sdk</code> V2 deposits and Omniston cross-chain execution with{" "}
+                  <code>orderTrack()</code>.
+                </li>
+                <li>
+                  <strong>Auto-sync every hour in production.</strong> This Option B prototype replays a reproducible
+                  mainnet snapshot (<code>npm run sync:data</code>); Milestone 1 runs an automated hourly indexer +
+                  Telegram Mini App.
+                </li>
+                <li>
+                  <strong>Push Telegram alerts yet.</strong> Milestone 3 ships the non-custodial Telegram bot that alerts
+                  users with 1-tap Mini App deep-links when their rule triggers.
+                </li>
+              </ul>
+            </div>
           </div>
         </div>
       </section>
@@ -357,34 +377,52 @@ export default function Page() {
       <footer className="foot">
         <div className="wrap foot-grid">
           <div>
-            <p className="wordmark">Probably for STON.fi</p>
-            <p style={{ marginTop: 8 }}>
-              Non-custodial LP advisor prototype built for the STON.fi Grants for Builders application. Never holds user
-              keys or funds.
+            <p className="wordmark">Probably</p>
+            <p className="foot-note">
+              Not financial advice. Option B prototype built for STON.fi Grants for Builders; every number is computed
+              from public STON.fi and TON mainnet data.
             </p>
           </div>
           <div>
-            <p className="k">Prior live proof</p>
+            <p className="k">Sources &amp; Prior Proof</p>
             <ul>
               <li>
+                <a href="https://api.ston.fi" target="_blank" rel="noreferrer">
+                  STON.fi API (V2 pools, farms, LP &amp; swap simulate)
+                </a>
+              </li>
+              <li>
+                <a href="https://docs.ston.fi" target="_blank" rel="noreferrer">
+                  Omniston RFQ (wss://omni-ws.ston.fi)
+                </a>
+              </li>
+              <li>
                 <a href={PRIOR_PROOF} target="_blank" rel="noreferrer">
-                  Probably v1 (Hedera/Uniswap live app)
+                  Probably v1 (prior live Hedera/Uniswap app)
                 </a>
               </li>
               <li>
                 <a href={PRIOR_REPO} target="_blank" rel="noreferrer">
-                  github.com/Sanchay117/probably-lp-agent
+                  Prior repo: Sanchay117/probably-lp-agent
+                </a>
+              </li>
+              <li>
+                <a href={REPO} target="_blank" rel="noreferrer">
+                  This repo: Sanchay117/probably-stonfi
                 </a>
               </li>
             </ul>
           </div>
           <div>
-            <p className="k">Live APIs used</p>
-            <ul>
-              <li>STON.fi API (<code>api.ston.fi/v1/*</code>)</li>
-              <li>Omniston RFQ (<code>wss://omni-ws.ston.fi</code>)</li>
-              <li>Read-only MCP (<code>/api/mcp</code>)</li>
-            </ul>
+            <p className="k">Data &amp; MCP</p>
+            <p className="foot-note">
+              Snapshot synced {snapshot.fetchedAt.slice(0, 16).replace("T", " ")} UTC across {snapshot.pools.length}{" "}
+              STON.fi V2 pools. Read-only MCP tools live at{" "}
+              <a href="/api/mcp" target="_blank" rel="noreferrer">
+                <code>/api/mcp</code>
+              </a>
+              .
+            </p>
           </div>
         </div>
       </footer>

@@ -2,7 +2,7 @@
 // Computes per-pool Net-vs-Hold (fees + farms + STON/USDt ILP offset - IL - move costs) and runs
 // Probably's discounted Gaussian belief + Monte Carlo probability-of-best + 6-check safety gate.
 
-import { beliefMean, emptyBelief, probBest, updateBelief, type Belief } from "./beliefs";
+import { beliefMean, beliefStderr, emptyBelief, probBest, updateBelief, type Belief } from "./beliefs";
 import {
   curveImpermanentLoss,
   effectiveIlpCapUsd,
@@ -14,10 +14,10 @@ import { describePolicy } from "./rule";
 import type {
   CheckResult,
   DecisionRow,
+  PeakTuple,
   Policy,
   PoolBreakdown,
   ReplayResult,
-  StonPoolSnapshot,
   StonSnapshot,
 } from "./types";
 
@@ -191,7 +191,7 @@ export function runReplay(
     const fixedArms: Record<string, number> = policy.stayIn && eligibleIds.length > 0 ? {} : { out: 0 };
     const probs =
       Object.keys(eligibleBeliefs).length > 0 || Object.keys(fixedArms).length > 0
-        ? probBest(eligibleBeliefs, fixedArms, capital, 2000, 17 + i)
+        ? probBest(eligibleBeliefs, fixedArms, capital, 4000, 17 + i)
         : { out: 1 };
 
     let bestArm = "out";
@@ -365,6 +365,16 @@ export function runReplay(
     seriesT.push(h.t);
     seriesAgent.push(Number(agentCumUsd.toFixed(2)));
 
+    const top: PeakTuple[] = Object.entries(probs)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 6)
+      .map(([id, pr]) => [
+        id,
+        Number(pr.toFixed(4)),
+        id === "out" ? 0 : Number(beliefMean(beliefs[id]).toFixed(4)),
+        id === "out" ? 0 : Number(beliefStderr(beliefs[id], capital).toFixed(4)),
+      ]);
+
     rows.push({
       t: h.t,
       arm: currentArm,
@@ -372,6 +382,7 @@ export function runReplay(
       bestArm,
       prob: bestProb,
       probs,
+      top,
       hourEdgeUsd: Number(hourEdgeUsd.toFixed(3)),
       cumEdgeUsd: Number(agentCumUsd.toFixed(2)),
       gramMovePct: Number(h.gramMovePct.toFixed(2)),
@@ -416,6 +427,7 @@ export function runReplay(
         periodPriceChangePct: Number(((r - 1) * 100).toFixed(2)),
         probNow: Number((finalProbs[p.id] || 0).toFixed(4)),
         meanHourlyEdgeUsd: Number(beliefMean(beliefs[p.id]).toFixed(4)),
+        stderrHourlyEdgeUsd: Number(beliefStderr(beliefs[p.id], capital).toFixed(4)),
       };
     })
     .sort((a, b) => b.edgeUsd - a.edgeUsd);
