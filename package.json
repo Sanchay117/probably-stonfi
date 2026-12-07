@@ -1,27 +1,27 @@
 {
-  "name": "probably",
+  "name": "probably-stonfi",
   "version": "0.1.0",
   "private": true,
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "sync:data": "tsx scripts/fetch-stonfi-history.ts",
+    "test:engine": "tsx scripts/test-engine.ts"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^1.17.0",
-    "@hashgraph/hedera-agent-kit": "^4.1.0",
-    "@hiero-ledger/sdk": "^2.91.0",
-    "ethers": "^6.17.0",
-    "next": "16.5.0",
-    "react": "19.3.1",
-    "react-dom": "19.3.1",
-    "viem": "^2.58.10",
+    "@ston-fi/omniston-sdk": "latest",
+    "next": "^16.5.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "ws": "^8.18.0",
     "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^20",
     "@types/react": "^19",
     "@types/react-dom": "^19",
+    "@types/ws": "^8.5.14",
     "tsx": "^4.23.15",
     "typescript": "^5"
   },
