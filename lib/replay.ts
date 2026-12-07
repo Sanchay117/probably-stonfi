@@ -1,218 +1,450 @@
-// Hour-by-hour replay of real swaps across pools, in two halves.
-// scoreHours: what every pool and range earned each hour versus holding the same tokens. Needs no rule.
-// runAgent: the agent's beliefs and decisions over those scores, under a rule, using only what it could
-// have known at the top of each hour. The backtest, the sweep, the rule box and the live agent share both.
-import { WIDTHS, OUT, RangeStrategy, type Arm, type Costs } from "./lp";
-import { emptyBelief, update, type Belief } from "./beliefs";
-import { decide, moveCostPer1k, DEFAULT_TUNING, type AgentState, type Policy, type Tuning, type Decision } from "./agent";
-import { usdPerHbar, usdPerRaw0, usdPerSauce, lariUsdPerHour, POOLS, type PoolConfig } from "./pool";
-import type { Swap } from "./mirror";
+// Deterministic hourly replay engine over real STON.fi V2 pools and real hourly OHLCV/volume candles.
+// Computes per-pool Net-vs-Hold (fees + farms + STON/USDt ILP offset - IL - move costs) and runs
+// Probably's discounted Gaussian belief + Monte Carlo probability-of-best + 6-check safety gate.
 
-export type PoolSeries = { pool: PoolConfig; swaps: Swap[] };
+import { beliefMean, emptyBelief, probBest, updateBelief, type Belief } from "./beliefs";
+import {
+  curveImpermanentLoss,
+  effectiveIlpCapUsd,
+  estimateMoveCostUsd,
+  hourlyFarmUsd,
+  hourlyFeeUsd,
+} from "./stonfi-math";
+import { describePolicy } from "./rule";
+import type {
+  CheckResult,
+  DecisionRow,
+  Policy,
+  PoolBreakdown,
+  ReplayResult,
+  StonPoolSnapshot,
+  StonSnapshot,
+} from "./types";
 
-export function buildArms(pools: PoolConfig[]): Arm[] {
-  return pools.flatMap((p) => WIDTHS.map((w) => ({ id: `${p.poolId}:${w.id}`, label: `${p.name} ${w.label}`, poolId: p.poolId, halfWidth: w.halfWidth })));
-}
+const WARMUP_HOURS = 72; // 3 days to calibrate initial discounted beliefs; remaining ~12 days evaluated out-of-sample.
 
-// Ranges are scored with $1,000 each, so every edge reads as "$ per $1,000".
-export const SCORE_CAPITAL_USD = 1000;
-const FALLBACK_SAUCE_USD = 0.00741782705201673; // SaucerSwap /tokens API, 2026-12-04, if the SAUCE pool isn't loaded
-
-export type HourScore = {
-  t: number; // top of the hour, unix seconds
-  hbarUsd: number; // $ per HBAR at the top of the hour
-  movePct: number; // HBAR's move over the previous hour, % (known at the top of this hour)
-  swaps: Record<number, number>; // swaps per pool this hour
-  edges: Record<string, number>; // each range's edge this hour, $ per $1,000 versus holding the same tokens
-  // Where each edge came from: swap fees, LARI rewards, cost of re-centring (the rest is price moves).
-  parts?: Record<string, { fees: number; rewards: number; cost: number }>;
-  // HBAR/USDC only, from worthFrom: what $1,000 (half USDC, half HBAR) is worth if held, or left in one range.
-  worth?: { hold: number; fixed: Record<string, number> };
-};
-
-export type Scored = {
-  hours: HourScore[];
-  arms: Arm[];
-  // After the last hour: the price and HBAR's move in that hour, for deciding the next one.
-  next: { t: number; hbarUsd: number; movePct: number };
-};
-
-export function scoreHours(series: PoolSeries[], start: number, end: number, opts: { costs: Costs; worthFrom?: number }): Scored {
-  const pools = series.map((s) => s.pool);
-  if (!series.find((s) => s.pool.poolId === 9)) throw new Error("the HBAR/USDC pool (9) is needed to price HBAR");
-  const arms = buildArms(pools);
-
-  const hourStarts: number[] = [];
-  for (let t = start; t < end; t += 3600) hourStarts.push(t);
-  const byHour = new Map<number, Map<number, Swap[]>>();
-  for (const h of hourStarts) byHour.set(h, new Map(pools.map((p) => [p.poolId, []])));
-  for (const s of series) for (const sw of s.swaps) {
-    if (sw.t < start || sw.t >= end) continue;
-    const h = Math.floor((sw.t - start) / 3600) * 3600 + start;
-    byHour.get(h)!.get(s.pool.poolId)!.push(sw);
-  }
-
-  const strategies = new Map(arms.map((a) => [a.id, new RangeStrategy(a.halfWidth, SCORE_CAPITAL_USD)]));
-  // HBAR/USDC set-and-forget ranges and plain holding, in dollars: what most LPs actually do.
-  const fixed = new Map(WIDTHS.map((w) => [w.id, new RangeStrategy(w.halfWidth, 1000, { fixed: true })]));
-  let hold0 = 0, hold1 = 0;
-
-  // Each pool's price and active liquidity: the last swap before the window, else its first swap.
-  const tip: Record<number, { s: number; L: number }> = {};
-  for (const s of series) {
-    const before = s.swaps.filter((w) => w.t < start).at(-1);
-    const first = before ?? s.swaps.find((w) => w.t >= start);
-    tip[s.pool.poolId] = { s: first?.sp ?? 1, L: first?.L ?? 0 };
-  }
-  const hbarNow = () => usdPerHbar(tip[9].s ** 2);
-  const sauceNow = (hbarUsd: number) => (tip[2] ? usdPerSauce(tip[2].s, hbarUsd) : FALLBACK_SAUCE_USD);
-  let prevHbarUsd = hbarNow();
-  const worthFrom = opts.worthFrom ?? Infinity;
-  const hours: HourScore[] = [];
-
-  for (const h of hourStarts) {
-    const hourSwaps = byHour.get(h)!;
-    const hbarUsd = hbarNow();
-    const sauceUsd = sauceNow(hbarUsd);
-    const edges: Record<string, number> = {};
-    const parts: Record<string, { fees: number; rewards: number; cost: number }> = {};
-    for (const a of arms) {
-      const p = POOLS[a.poolId!];
-      const t = tip[p.poolId];
-      const r = strategies.get(a.id)!.step(t.s, hourSwaps.get(p.poolId)!, p, opts.costs, usdPerRaw0(t.s, hbarUsd), {
-        t0: h, lActive: t.L, lariUsdPerHour: lariUsdPerHour(p, h, hbarUsd, sauceUsd),
-      });
-      edges[a.id] = r.edgeUsdPer1k;
-      parts[a.id] = { fees: r.feesUsdPer1k, rewards: r.rewardsUsdPer1k, cost: r.costUsdPer1k };
-    }
-
-    const tracking = h >= worthFrom;
-    if (tracking) {
-      if (hold0 === 0) {
-        hold0 = 500e6;
-        hold1 = 500e6 * tip[9].s ** 2;
-      }
-      const lari9 = lariUsdPerHour(POOLS[9], h, hbarUsd, sauceUsd);
-      for (const [, f] of fixed) f.step(tip[9].s, hourSwaps.get(9)!, POOLS[9], opts.costs, 1e-6, { t0: h, lActive: tip[9].L, lariUsdPerHour: lari9 });
-    }
-
-    // Advance each pool's price and active liquidity to the end of the hour.
-    for (const p of pools) {
-      const sw = hourSwaps.get(p.poolId)!;
-      if (sw.length) tip[p.poolId] = { s: sw[sw.length - 1].sp, L: sw[sw.length - 1].L };
-    }
-    const s9 = tip[9].s;
-    hours.push({
-      t: h,
-      hbarUsd,
-      movePct: (hbarUsd / prevHbarUsd - 1) * 100,
-      swaps: Object.fromEntries(pools.map((p) => [p.poolId, hourSwaps.get(p.poolId)!.length])),
-      edges,
-      parts,
-      worth: tracking ? { hold: (hold0 + hold1 / s9 ** 2) / 1e6, fixed: Object.fromEntries([...fixed].map(([id, f]) => [id, f.total(s9) / 1e6])) } : undefined,
-    });
-    prevHbarUsd = hbarUsd;
-  }
-  const endHbar = hbarNow();
-  return { hours, arms, next: { t: end, hbarUsd: endHbar, movePct: (endHbar / prevHbarUsd - 1) * 100 } };
-}
-
-export type AgentRow = {
+type AlignedHour = {
   t: number;
-  arm: string; // where the agent's liquidity sat this hour ("out" or "<poolId>:<widthId>")
-  edge: number; // what that earned versus holding, after the cost of moving, $ per $1,000
-  cost: number;
-  action: Decision["action"];
-  reason?: string; // kept for moves and exits
-  pBest: Record<string, number>;
-  belief: Record<string, number>; // believed hourly edge per range
+  gramMovePct: number;
+  poolHour: Record<
+    string,
+    {
+      open: number;
+      close: number;
+      volumeUsd: number;
+      hourReturnRatio: number;
+    }
+  >;
 };
 
-export type AgentRun = {
-  rows: AgentRow[];
-  state: AgentState;
-  // The decision for the hour after the last scored one: what the agent does now, when run live.
-  next: Decision;
-};
+function alignCandles(snapshot: StonSnapshot): AlignedHour[] {
+  // Use USDt/GRAM (flagship pool) timestamps as canonical hourly timeline
+  const anchor = snapshot.pools.find((p) => p.id === "usdt-gram") || snapshot.pools[0];
+  const byPoolMap = new Map<string, Map<number, [number, number, number, number, number, number]>>();
+  for (const p of snapshot.pools) {
+    const m = new Map<number, [number, number, number, number, number, number]>();
+    for (const c of p.candles) m.set(c[0], c);
+    byPoolMap.set(p.id, m);
+  }
 
-export function runAgent(
-  scored: Scored,
-  opts: {
-    policy: Policy;
-    costs: Costs;
-    tuning?: Tuning;
-    evalFrom?: number; // before this the agent only learns and holds nothing
-    until?: number; // stop before this hour (to cut a training window)
-    initial?: Pick<AgentState, "current" | "lastMoveAt" | "moves">;
-    pools?: Record<number, PoolConfig>; // SaucerSwap's by default; lib/uniswap.ts passes Uniswap's
-    asset?: string; // what the brake watches, "HBAR" by default
-  },
-): AgentRun {
-  const tuning = opts.tuning ?? DEFAULT_TUNING;
-  const { arms } = scored;
-  const armById = new Map<string, Arm>([...arms.map((a) => [a.id, a] as const), ["out", OUT]]);
-  const capitalUsd = opts.policy.maxCapitalUsd;
-  const pools = opts.pools ?? POOLS;
-  const asset = opts.asset;
-  const moveCost = (from: Arm, to: Arm) => moveCostPer1k(from, to, (id) => pools[id].feePips, opts.costs.gasPerMoveUsd, capitalUsd);
-  const state: AgentState = {
-    current: opts.initial?.current ?? "out",
-    lastMoveAt: opts.initial?.lastMoveAt ?? null,
-    moves: [...(opts.initial?.moves ?? [])],
-    beliefs: Object.fromEntries(arms.map((a) => [a.id, emptyBelief()])) as Record<string, Belief>,
-  };
-  const evalFrom = opts.evalFrom ?? scored.hours[0]?.t ?? 0;
-  const until = opts.until ?? Infinity;
-  const rows: AgentRow[] = [];
+  const lastPrice = new Map<string, number>();
+  for (const p of snapshot.pools) {
+    if (p.candles.length > 0) lastPrice.set(p.id, p.candles[0][4]);
+  }
 
-  for (const h of scored.hours) {
-    if (h.t >= until) break;
-    const live = h.t >= evalFrom;
-    let d: Decision | null = null;
-    let movedCost = 0;
-    if (live) {
-      d = decide(state, opts.policy, { now: h.t, lastHourMovePct: h.movePct, arms, moveCost, asset }, tuning);
-      if (d.to !== state.current) {
-        movedCost = moveCost(armById.get(state.current) ?? OUT, armById.get(d.to) ?? OUT);
-        state.current = d.to;
-        state.lastMoveAt = h.t;
-        state.moves.push(h.t);
+  const hours: AlignedHour[] = [];
+  for (const c of anchor.candles) {
+    const t = c[0];
+    const poolHour: AlignedHour["poolHour"] = {};
+    for (const p of snapshot.pools) {
+      const m = byPoolMap.get(p.id)!;
+      const found = m.get(t);
+      const prev = lastPrice.get(p.id) || (found ? found[1] : 1);
+      if (found) {
+        const open = found[1] > 0 ? found[1] : prev;
+        const close = found[4] > 0 ? found[4] : open;
+        const vol = Math.max(0, found[5] || 0);
+        poolHour[p.id] = {
+          open,
+          close,
+          volumeUsd: vol,
+          hourReturnRatio: prev > 0 ? close / prev : 1,
+        };
+        lastPrice.set(p.id, close);
+      } else {
+        poolHour[p.id] = { open: prev, close: prev, volumeUsd: 0, hourReturnRatio: 1 };
       }
     }
-    for (const a of arms) state.beliefs[a.id] = update(state.beliefs[a.id], h.edges[a.id], tuning.gamma);
-    if (!d) continue;
+    const g = poolHour[anchor.id];
+    const gramMovePct = Math.abs((g.hourReturnRatio - 1) * 100);
+    hours.push({ t, gramMovePct, poolHour });
+  }
+  return hours;
+}
+
+export function runReplay(
+  snapshot: StonSnapshot,
+  policy: Policy,
+  understood?: string,
+  ignored: string[] = [],
+): ReplayResult {
+  const hours = alignCandles(snapshot);
+  const pools = snapshot.pools;
+  const poolById = Object.fromEntries(pools.map((p) => [p.id, p]));
+  const capital = policy.capitalUsd;
+
+  const eligibleIds = pools
+    .filter(
+      (p) =>
+        policy.allowedPoolIds.includes(p.id) &&
+        policy.allowedCurves.includes(p.curve) &&
+        p.tvlUsd >= policy.minTvlUsd,
+    )
+    .map((p) => p.id);
+
+  // Move costs per pool for this capital size
+  const moveCosts: Record<string, number> = Object.fromEntries(
+    pools.map((p) => [p.id, estimateMoveCostUsd(p, capital, snapshot.measuredMoveGasUsd)]),
+  );
+
+  // Track static buy-and-hold-LP performance from warmup end (t[WARMUP_HOURS]) to end
+  const evalStart = Math.min(WARMUP_HOURS, Math.max(0, hours.length - 24));
+  const staticStartPrice: Record<string, number> = {};
+  const staticFees: Record<string, number> = {};
+  const staticFarms: Record<string, number> = {};
+  const staticMaxMove: Record<string, number> = {};
+  const staticSeries: Record<string, number[]> = {};
+  for (const p of pools) {
+    staticStartPrice[p.id] = hours[evalStart]?.poolHour[p.id]?.open || 1;
+    staticFees[p.id] = 0;
+    staticFarms[p.id] = 0;
+    staticMaxMove[p.id] = 0;
+    staticSeries[p.id] = [];
+  }
+
+  // Discounted beliefs updated on every hour (starting from hour 0 through end).
+  // Uses local 24h rolling-anchor IL per pool so beliefs never hallucinate "positive IL" rebounds.
+  const beliefs: Record<string, Belief> = Object.fromEntries(pools.map((p) => [p.id, emptyBelief()]));
+  const priceWindow: Record<string, number[]> = Object.fromEntries(pools.map((p) => [p.id, []]));
+
+  // Agent state during evaluation period
+  let currentArm = "out";
+  let armEntryPrice = 1;
+  let armPrevIlUsd = 0;
+  let armIlpUsedUsd = 0;
+  let agentCumUsd = 0;
+  let moves = 0;
+  let hoursOut = 0;
+  const moveTimestamps: number[] = [];
+  const hoursByArm: Record<string, number> = { out: 0, ...Object.fromEntries(pools.map((p) => [p.id, 0])) };
+  const seriesT: number[] = [];
+  const seriesAgent: number[] = [];
+  const rows: DecisionRow[] = [];
+
+  for (let i = 0; i < hours.length; i++) {
+    const h = hours[i];
+
+    // 1. Update beliefs with honest hourly edge: fees + farms + local hourly IL (plus ILP cushion if STON/USDt)
+    for (const p of pools) {
+      const ph = h.poolHour[p.id];
+      const fee = hourlyFeeUsd(ph.volumeUsd, p.lpFeeBps, p.tvlUsd, capital);
+      const farm = hourlyFarmUsd(p.farmApy, capital, policy.includeFarms);
+
+      // Measure both 1-hour shock IL and amortized 24h drift IL so sudden crashes & steady trends both penalize beliefs
+      const win = priceWindow[p.id];
+      win.push(ph.close);
+      if (win.length > 24) win.shift();
+      const r1h = ph.hourReturnRatio;
+      const r24h = win[0] > 0 ? ph.close / win[0] : 1;
+      const il1hUsd = capital * curveImpermanentLoss(r1h, p.curve, p.w0);
+      const il24hAmortUsd = (capital * curveImpermanentLoss(r24h, p.curve, p.w0)) / Math.max(1, win.length);
+      const localIlUsd = Math.min(il1hUsd, il24hAmortUsd);
+
+      const ilpCap = effectiveIlpCapUsd(p.hasIlp, capital).maxUsd;
+      const ilpHourlyOffset = Math.min(ilpCap / (30 * 24) * 8, Math.max(0, -localIlUsd));
+      const hourlyEdge = fee + farm + localIlUsd + ilpHourlyOffset;
+      beliefs[p.id] = updateBelief(beliefs[p.id], hourlyEdge);
+    }
+
+    if (i < evalStart) continue;
+
+    // 2. Update static pool benchmarks for evaluation window
+    for (const p of pools) {
+      const ph = h.poolHour[p.id];
+      const movePct = Math.abs((ph.hourReturnRatio - 1) * 100);
+      if (movePct > staticMaxMove[p.id]) staticMaxMove[p.id] = movePct;
+      staticFees[p.id] += hourlyFeeUsd(ph.volumeUsd, p.lpFeeBps, p.tvlUsd, capital);
+      staticFarms[p.id] += hourlyFarmUsd(p.farmApy, capital, policy.includeFarms);
+
+      const r = staticStartPrice[p.id] > 0 ? ph.close / staticStartPrice[p.id] : 1;
+      const rawIlUsd = capital * curveImpermanentLoss(r, p.curve, p.w0);
+      const ilpCap = effectiveIlpCapUsd(p.hasIlp, capital).maxUsd;
+      const ilpOffsetUsd = Math.min(ilpCap, Math.max(0, -rawIlUsd));
+      const net = staticFees[p.id] + staticFarms[p.id] + rawIlUsd + ilpOffsetUsd - moveCosts[p.id];
+      staticSeries[p.id].push(Number(net.toFixed(2)));
+    }
+
+    // 3. Score probability-of-best across eligible pools + "out" (fixed edge = 0 unless stayIn forced)
+    const eligibleBeliefs: Record<string, Belief> = Object.fromEntries(
+      eligibleIds.map((id) => [id, beliefs[id]]),
+    );
+    const fixedArms: Record<string, number> = policy.stayIn && eligibleIds.length > 0 ? {} : { out: 0 };
+    const probs =
+      Object.keys(eligibleBeliefs).length > 0 || Object.keys(fixedArms).length > 0
+        ? probBest(eligibleBeliefs, fixedArms, capital, 2000, 17 + i)
+        : { out: 1 };
+
+    let bestArm = "out";
+    let bestProb = -1;
+    for (const [arm, pr] of Object.entries(probs)) {
+      if (pr > bestProb) {
+        bestProb = pr;
+        bestArm = arm;
+      }
+    }
+
+    // 4. Evaluate 6-check safety gate before changing position
+    const movesLast24h = moveTimestamps.filter((ts) => h.t - ts < 86400).length;
+    const activeCheckPool = bestArm !== "out" ? bestArm : currentArm !== "out" ? currentArm : null;
+    const activePoolMovePct = activeCheckPool
+      ? Math.abs((h.poolHour[activeCheckPool].hourReturnRatio - 1) * 100)
+      : 0;
+    const relevantMovePct = Math.max(h.gramMovePct, activePoolMovePct);
+    const brakeTripped =
+      policy.sitOutIfHourMovePct !== null && relevantMovePct > policy.sitOutIfHourMovePct;
+    const bestMeanHourly = bestArm === "out" ? 0 : beliefMean(beliefs[bestArm]);
+    const currentMeanHourly = currentArm === "out" ? 0 : beliefMean(beliefs[currentArm]);
+    const edgeGainHourly = bestMeanHourly - currentMeanHourly;
+    const switchCost = bestArm === currentArm ? 0 : bestArm === "out" ? snapshot.measuredMoveGasUsd : moveCosts[bestArm];
+    const paybackHours = edgeGainHourly > 0 ? switchCost / edgeGainHourly : Infinity;
+
+    const checks: CheckResult[] = [
+      {
+        name: "Rule allows pool",
+        passed: bestArm === "out" || eligibleIds.includes(bestArm),
+        detail: bestArm === "out" ? "Sitting out is allowed" : `${poolById[bestArm].label} matches your pool & TVL rules`,
+      },
+      {
+        name: "Volatility brake",
+        passed: !brakeTripped,
+        detail:
+          policy.sitOutIfHourMovePct === null
+            ? "No hourly move limit set"
+            : `Pair/GRAM moved ${relevantMovePct.toFixed(2)}% in 1h (limit ${policy.sitOutIfHourMovePct}%)`,
+      },
+      {
+        name: "Confidence gate",
+        passed: bestArm === "out" || bestProb >= policy.confidenceMin || policy.stayIn,
+        detail: `${Math.round(bestProb * 100)}% sure (threshold ${Math.round(policy.confidenceMin * 100)}%)`,
+      },
+      {
+        name: "Positive edge vs hold",
+        passed: bestArm === "out" || bestMeanHourly > 0 || policy.stayIn,
+        detail:
+          bestArm === "out"
+            ? "Holding tokens = $0.00/hr vs hold"
+            : `${bestMeanHourly >= 0 ? "+" : ""}$${bestMeanHourly.toFixed(3)}/hr expected edge`,
+      },
+      {
+        name: `Cost payback ≤ ${Math.round(policy.paybackMaxHours / 24)}d`,
+        passed: bestArm === currentArm || bestArm === "out" || paybackHours <= policy.paybackMaxHours || policy.stayIn,
+        detail:
+          bestArm === currentArm
+            ? "Already in target position"
+            : Number.isFinite(paybackHours)
+              ? `$${switchCost.toFixed(2)} entry pays back in ${paybackHours.toFixed(1)}h`
+              : "Does not pay back switch cost",
+      },
+      {
+        name: "Daily move cap",
+        passed: movesLast24h < policy.maxMovesPerDay || brakeTripped,
+        detail: `${movesLast24h}/${policy.maxMovesPerDay} moves in last 24h`,
+      },
+    ];
+
+    let action: DecisionRow["action"] = "hold";
+    let reason = "";
+    let moveCostNow = 0;
+
+    if (eligibleIds.length === 0) {
+      if (currentArm !== "out") {
+        action = "sit_out";
+        moveCostNow = snapshot.measuredMoveGasUsd;
+        currentArm = "out";
+        armPrevIlUsd = 0;
+        armIlpUsedUsd = 0;
+        moves++;
+        moveTimestamps.push(h.t);
+        reason = "No pools pass your rule; stepped out to hold tokens.";
+      } else {
+        reason = "Staying out — no pools match your current rule.";
+      }
+    } else if (brakeTripped && !policy.stayIn) {
+      if (currentArm !== "out") {
+        action = "sit_out";
+        moveCostNow = snapshot.measuredMoveGasUsd;
+        currentArm = "out";
+        armPrevIlUsd = 0;
+        armIlpUsedUsd = 0;
+        moves++;
+        moveTimestamps.push(h.t);
+        reason = `Pair/GRAM moved ${relevantMovePct.toFixed(2)}% in an hour (above your ${policy.sitOutIfHourMovePct}% brake); exited to sit out.`;
+      } else {
+        reason = `Sitting out — pair/GRAM moved ${relevantMovePct.toFixed(2)}% (brake ${policy.sitOutIfHourMovePct}%).`;
+      }
+    } else if (bestArm === "out" && !policy.stayIn) {
+      if (currentArm !== "out" && bestProb >= policy.confidenceMin && movesLast24h < policy.maxMovesPerDay) {
+        action = "sit_out";
+        moveCostNow = snapshot.measuredMoveGasUsd;
+        currentArm = "out";
+        armPrevIlUsd = 0;
+        armIlpUsedUsd = 0;
+        moves++;
+        moveTimestamps.push(h.t);
+        reason = `${Math.round(bestProb * 100)}% sure sitting out beats every allowed pool; stepped out.`;
+      } else if (currentArm === "out") {
+        reason = `Sitting out (${Math.round(bestProb * 100)}% sure holding beats all allowed pools).`;
+      } else {
+        reason = `Held ${poolById[currentArm].label} — not sure enough (${Math.round(bestProb * 100)}%) to pay exit costs yet.`;
+      }
+    } else if (bestArm !== currentArm) {
+      const canSwitch =
+        movesLast24h < policy.maxMovesPerDay &&
+        (policy.stayIn ||
+          (bestProb >= policy.confidenceMin &&
+            bestMeanHourly > 0 &&
+            paybackHours <= policy.paybackMaxHours));
+      if (canSwitch && bestArm !== "out") {
+        action = "move";
+        moveCostNow = moveCosts[bestArm];
+        currentArm = bestArm;
+        armEntryPrice = h.poolHour[bestArm].open || 1;
+        armPrevIlUsd = 0;
+        armIlpUsedUsd = 0;
+        moves++;
+        moveTimestamps.push(h.t);
+        reason = `Moved into ${poolById[bestArm].label} (${Math.round(bestProb * 100)}% sure, pays back $${moveCostNow.toFixed(2)} entry in ${Number.isFinite(paybackHours) ? `${paybackHours.toFixed(1)}h` : "forced by rule"}).`;
+      } else {
+        const failed = checks.filter((c) => !c.passed).map((c) => c.name);
+        reason =
+          currentArm === "out"
+            ? `Stayed out — ${poolById[bestArm]?.label || bestArm} missed ${failed.join(", ")}.`
+            : `Stayed in ${poolById[currentArm].label} — switching to ${poolById[bestArm]?.label || bestArm} missed ${failed.join(", ")}.`;
+      }
+    } else {
+      reason =
+        currentArm === "out"
+          ? `Sitting out (${Math.round(bestProb * 100)}% sure).`
+          : `Stayed in ${poolById[currentArm].label} (${Math.round(bestProb * 100)}% sure, +$${bestMeanHourly.toFixed(3)}/hr est.).`;
+    }
+
+    // 5. Realize agent's actual PnL vs holding for this hour
+    let hourEdgeUsd = -moveCostNow;
+    if (currentArm !== "out") {
+      const p = poolById[currentArm];
+      const ph = h.poolHour[currentArm];
+      const fee = hourlyFeeUsd(ph.volumeUsd, p.lpFeeBps, p.tvlUsd, capital);
+      const farm = hourlyFarmUsd(p.farmApy, capital, policy.includeFarms);
+      const r = armEntryPrice > 0 ? ph.close / armEntryPrice : 1;
+      const cumIl = capital * curveImpermanentLoss(r, p.curve, p.w0);
+      const deltaIl = cumIl - armPrevIlUsd;
+      armPrevIlUsd = cumIl;
+
+      const ilpCap = effectiveIlpCapUsd(p.hasIlp, capital).maxUsd;
+      const newIlpUsed = Math.min(ilpCap, Math.max(0, -cumIl));
+      const deltaIlp = newIlpUsed - armIlpUsedUsd;
+      armIlpUsedUsd = newIlpUsed;
+
+      hourEdgeUsd += fee + farm + deltaIl + deltaIlp;
+    } else {
+      hoursOut++;
+    }
+
+    hoursByArm[currentArm] = (hoursByArm[currentArm] || 0) + 1;
+    agentCumUsd += hourEdgeUsd;
+    seriesT.push(h.t);
+    seriesAgent.push(Number(agentCumUsd.toFixed(2)));
+
     rows.push({
       t: h.t,
-      arm: state.current,
-      edge: (state.current === "out" ? 0 : h.edges[state.current]) - movedCost,
-      cost: movedCost,
-      action: d.action,
-      reason: d.action === "stay" ? undefined : d.reason,
-      pBest: d.pBest,
-      belief: d.edge,
+      arm: currentArm,
+      action,
+      bestArm,
+      prob: bestProb,
+      probs,
+      hourEdgeUsd: Number(hourEdgeUsd.toFixed(3)),
+      cumEdgeUsd: Number(agentCumUsd.toFixed(2)),
+      gramMovePct: Number(h.gramMovePct.toFixed(2)),
+      reason,
+      checks,
     });
   }
 
-  const cut = until !== Infinity;
-  const nextT = cut ? until : scored.next.t;
-  const movePct = cut ? scored.hours.find((h) => h.t === until)?.movePct ?? 0 : scored.next.movePct;
-  const next = decide(state, opts.policy, { now: nextT, lastHourMovePct: movePct, arms, moveCost, asset }, tuning);
-  return { rows, state, next };
-}
+  // Final per-pool breakdown over the evaluation window
+  const finalProbs = rows[rows.length - 1]?.probs || { out: 1 };
+  const breakdown: PoolBreakdown[] = pools
+    .map((p) => {
+      const endPrice = hours[hours.length - 1]?.poolHour[p.id]?.close || 1;
+      const startPrice = staticStartPrice[p.id] || 1;
+      const r = startPrice > 0 ? endPrice / startPrice : 1;
+      const ilUsd = capital * curveImpermanentLoss(r, p.curve, p.w0);
+      const ilpCap = effectiveIlpCapUsd(p.hasIlp, capital);
+      const ilpOffsetUsd = Math.min(ilpCap.maxUsd, Math.max(0, -ilUsd));
+      const entryCostUsd = moveCosts[p.id];
+      const edgeUsd = staticFees[p.id] + staticFarms[p.id] + ilUsd + ilpOffsetUsd - entryCostUsd;
+      return {
+        id: p.id,
+        label: p.label,
+        address: p.address,
+        curve: p.curve,
+        w0: p.w0,
+        tvlUsd: p.tvlUsd,
+        volume24hUsd: p.volume24hUsd,
+        lpFeeBps: p.lpFeeBps,
+        protocolFeeBps: p.protocolFeeBps,
+        headlineApy30d: p.apy30d,
+        farmApy: p.farmApy,
+        hasIlp: p.hasIlp,
+        ilpEffectiveCapPct: Number(ilpCap.maxPct.toFixed(2)),
+        edgeUsd: Number(edgeUsd.toFixed(2)),
+        feesUsd: Number(staticFees[p.id].toFixed(2)),
+        farmUsd: Number(staticFarms[p.id].toFixed(2)),
+        ilUsd: Number(ilUsd.toFixed(2)),
+        ilpOffsetUsd: Number(ilpOffsetUsd.toFixed(2)),
+        entryCostUsd: Number(entryCostUsd.toFixed(2)),
+        maxHourMovePct: Number(staticMaxMove[p.id].toFixed(2)),
+        periodPriceChangePct: Number(((r - 1) * 100).toFixed(2)),
+        probNow: Number((finalProbs[p.id] || 0).toFixed(4)),
+        meanHourlyEdgeUsd: Number(beliefMean(beliefs[p.id]).toFixed(4)),
+      };
+    })
+    .sort((a, b) => b.edgeUsd - a.edgeUsd);
 
-export function loadSeries(read: (file: string) => string, poolIds: number[], dir = "data"): { series: PoolSeries[]; start: number; end: number } {
-  const series: PoolSeries[] = [];
-  let start = 0, end = Infinity;
-  for (const id of poolIds) {
-    const p = POOLS[id];
-    const raw = JSON.parse(read(`${dir}/swaps-${p.network}-${p.poolId}.json`));
-    start = Math.max(start, raw.start);
-    end = Math.min(end, raw.end);
-    series.push({ pool: p, swaps: (Object.values(raw.byDay) as Swap[][]).flat().sort((a, b) => a.t - b.t) });
-  }
-  return { series, start, end };
-}
+  const bestStatic = breakdown[0];
+  const worstStatic = breakdown[breakdown.length - 1];
 
-export function sum<T>(rows: T[], f: (r: T) => number): number {
-  return rows.reduce((a, r) => a + f(r), 0);
+  return {
+    fetchedAt: snapshot.fetchedAt,
+    policy,
+    understood: understood || describePolicy(policy, pools),
+    ignored,
+    hoursEvaluated: rows.length,
+    warmupHours: evalStart,
+    startT: seriesT[0] || 0,
+    endT: seriesT[seriesT.length - 1] || 0,
+    agentTotalUsd: Number(agentCumUsd.toFixed(2)),
+    bestStaticPool: { id: bestStatic.id, label: bestStatic.label, totalUsd: bestStatic.edgeUsd },
+    worstStaticPool: { id: worstStatic.id, label: worstStatic.label, totalUsd: worstStatic.edgeUsd },
+    moves,
+    hoursOut,
+    hoursByArm,
+    series: {
+      t: seriesT,
+      agent: seriesAgent,
+      pools: staticSeries,
+    },
+    breakdown,
+    now: rows[rows.length - 1],
+    recentLog: rows.slice(-36).reverse(),
+  };
 }

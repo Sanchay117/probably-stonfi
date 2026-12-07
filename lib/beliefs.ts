@@ -1,39 +1,44 @@
-// What the agent believes about each range: a discounted estimate of its hourly edge over holding,
-// and how sure it is that each range is the best one right now (Thompson-style sampling).
+// Discounted Gaussian belief per STON.fi V2 pool + Monte Carlo probability-of-best (Thompson sampling).
+// Adapted from Probably's core engine for full-range CPI, weighted WCPI, and WStable pools.
 
 export type Belief = {
-  w: number; // discounted count of hours seen
-  s: number; // discounted sum of hourly edge ($ per $1,000)
+  w: number; // discounted hours seen
+  s: number; // discounted sum of hourly edge ($ for current capital)
   q: number; // discounted sum of squares
-  n: number; // plain count of hours seen
+  n: number; // raw count of hours seen
 };
 
-// Half-life of about a day: an hour's evidence counts half as much 23 hours later.
+// Half-life ~23 hours: recent swap/volatility regimes weigh more than last week's.
 export const GAMMA = 0.97;
-const VAR_FLOOR = 0.01 ** 2; // $0.01 per $1,000 per hour
 
 export const emptyBelief = (): Belief => ({ w: 0, s: 0, q: 0, n: 0 });
 
-export function update(b: Belief, r: number, gamma = GAMMA): Belief {
-  return { w: gamma * b.w + 1, s: gamma * b.s + r, q: gamma * b.q + r * r, n: b.n + 1 };
+export function updateBelief(b: Belief, hourlyEdge: number, gamma = GAMMA): Belief {
+  return {
+    w: gamma * b.w + 1,
+    s: gamma * b.s + hourlyEdge,
+    q: gamma * b.q + hourlyEdge * hourlyEdge,
+    n: b.n + 1,
+  };
 }
 
-export function mean(b: Belief): number {
+export function beliefMean(b: Belief): number {
   return b.w > 0 ? b.s / b.w : 0;
 }
 
-// Standard error of the mean, with a weak prior (two pseudo-hours at a $0.50 spread) so a
-// range with little data is treated as uncertain rather than certain.
-export function stderr(b: Belief): number {
-  if (b.w === 0) return 0.5;
-  const m = mean(b);
-  const v = Math.max(b.q / b.w - m * m, VAR_FLOOR);
-  const priorW = 2, priorV = 0.5 ** 2;
+export function beliefStderr(b: Belief, scaleUsd = 1000): number {
+  const s = scaleUsd / 1000;
+  const varFloor = (0.01 * s) ** 2;
+  const priorW = 2;
+  const priorV = (0.35 * s) ** 2;
+  if (b.w === 0) return 0.35 * s;
+  const m = beliefMean(b);
+  const v = Math.max(b.q / b.w - m * m, varFloor);
   return Math.sqrt((v * b.w + priorV * priorW) / (b.w + priorW) / (b.w + priorW));
 }
 
-// Small seeded RNG so the same data gives the same probabilities (and the HCS log can be re-checked).
-export function rng(seed: number) {
+// Seeded Mulberry32 PRNG so identical market data produces identical probabilities.
+export function seededRng(seed: number) {
   let a = seed >>> 0;
   return () => {
     a = (a + 0x6d2b79f5) >>> 0;
@@ -44,29 +49,36 @@ export function rng(seed: number) {
   };
 }
 
-function normal(r: () => number): number {
-  const u = Math.max(r(), 1e-12), v = r();
+function normalDraw(rand: () => number): number {
+  const u = Math.max(rand(), 1e-12);
+  const v = rand();
   return Math.sqrt(-2 * Math.log(u)) * Math.cos(2 * Math.PI * v);
 }
 
-// Probability that each arm has the highest true edge, by sampling from each belief.
-// `fixed` arms (sitting out) have a known edge of exactly zero.
 export function probBest(
   beliefs: Record<string, Belief>,
   fixed: Record<string, number>,
+  scaleUsd = 1000,
   draws = 4000,
-  seed = 7,
+  seed = 17,
 ): Record<string, number> {
   const ids = [...Object.keys(fixed), ...Object.keys(beliefs)];
   const wins: Record<string, number> = Object.fromEntries(ids.map((id) => [id, 0]));
-  const r = rng(seed);
+  const rand = seededRng(seed);
   for (let i = 0; i < draws; i++) {
-    let best = "", bestV = -Infinity;
+    let best = "";
+    let bestVal = -Infinity;
     for (const id of ids) {
-      const v = id in fixed ? fixed[id] : mean(beliefs[id]) + stderr(beliefs[id]) * normal(r);
-      if (v > bestV) { bestV = v; best = id; }
+      const val =
+        id in fixed
+          ? fixed[id]
+          : beliefMean(beliefs[id]) + beliefStderr(beliefs[id], scaleUsd) * normalDraw(rand);
+      if (val > bestVal) {
+        bestVal = val;
+        best = id;
+      }
     }
-    wins[best]++;
+    if (best) wins[best]++;
   }
   return Object.fromEntries(ids.map((id) => [id, wins[id] / draws]));
 }
