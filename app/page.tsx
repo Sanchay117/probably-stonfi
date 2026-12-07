@@ -1,257 +1,390 @@
-import Range from "./ui/Range";
-import RuleBox from "./ui/RuleBox";
-import Fleet from "./ui/Fleet";
-import Uniswap from "./ui/Uniswap";
+import RuleTester from "./ui/RuleTester";
 import ReplayChart from "./ui/ReplayChart";
-import { Now, SureBars, DecisionLog } from "./ui/Live";
-import { InView } from "./ui/Motion";
-import examplesJson from "@/generated/examples.json";
-import identityJson from "@/generated/identity.json";
-import type { RuleResult } from "@/lib/try-rule";
-import { file, chartData, facts, breakdown, replayNow, replayLog, fmtUsd } from "@/lib/view";
-import { AGENT_ACCOUNT, DEFAULT_TOPIC, hashscanAccount, hashscanTopic, hashscanTx } from "@/lib/hcs";
+import OmnistonEntry from "./ui/OmnistonEntry";
+import { DEFAULT_POLICY_RULE, parsePlainRule } from "@/lib/rule";
+import { runReplay } from "@/lib/replay";
+import { curveShortName } from "@/lib/stonfi-math";
+import { fmtCompactUsd, fmtPct, fmtUsd, snapshot } from "@/lib/snapshot";
 
-const examples = examplesJson as unknown as Record<string, RuleResult>;
-// Its ERC-8004 entry on Hedera testnet, once scripts/identity.ts has registered it (agentId null until then).
-const identity = identityJson as { agentId: number | null; registry?: string; txs?: string[] };
-const REPO = process.env.NEXT_PUBLIC_REPO_URL || "https://github.com/Sanchay117/probably-lp-agent";
-const VIDEO = "https://youtu.be/OfvV_XEDbdg";
+const PRIOR_PROOF = "https://probably-lp-agent-wheat.vercel.app";
+const PRIOR_REPO = "https://github.com/Sanchay117/probably-lp-agent";
 
 export default function Page() {
-  const f = facts();
-  const chart = chartData();
-  const labels = Object.fromEntries(file.arms.map((a) => [a.id, a.label]));
-  const now = replayNow();
-  const agent = chart.series[0];
-  const base = chart.t.map((t, i) => ({ t, cum: agent.values[i] })).filter((_, i) => i % 6 === 0 || i === chart.t.length - 1);
-  const outSpans: [number, number][] = [];
-  for (const r of file.agent.rows) {
-    if (r.arm !== "out") continue;
-    const last = outSpans[outSpans.length - 1];
-    if (last && last[1] === r.t) last[1] = r.t + 3600;
-    else outSpans.push([r.t, r.t + 3600]);
+  const def = parsePlainRule(DEFAULT_POLICY_RULE, snapshot.pools);
+  const replay = runReplay(snapshot, def.policy, def.understood, def.ignored);
+
+  const poolLabels: Record<string, string> = Object.fromEntries(snapshot.pools.map((p) => [p.id, p.label]));
+  const nowLabel = replay.now.arm === "out" ? "Sit out" : poolLabels[replay.now.arm] || replay.now.arm;
+
+  // Also compute the tight-brake over-trading contrast on the exact same real data
+  const overtradeRule = parsePlainRule(
+    "Sit out if any pool moves more than 2.5% in an hour, TVL at least $100k, at most 3 moves a day, $1,000.",
+    snapshot.pools,
+  );
+  const overtrade = runReplay(snapshot, overtradeRule.policy, overtradeRule.understood, overtradeRule.ignored);
+
+  const outIndices: number[] = [];
+  replay.recentLog.slice().reverse(); // keep recentLog intact
+  // Compute out indices directly from series length vs hoursByArm by checking decision rows via re-derivation:
+  // Use full series timestamps from replay.series
+  const chartSeries = [
+    { id: "agent", label: "Probably (V2 rule)", color: "#0f1d1f", values: replay.series.agent },
+    { id: "storm-gram", label: "STORM/GRAM (CPI + Farm)", color: "#0088cc", values: replay.series.pools["storm-gram"] || [], dashed: true },
+    { id: "gram-tston", label: "GRAM/tsTON (WStable)", color: "#1f7a4c", values: replay.series.pools["gram-tston"] || [], dashed: true },
+    { id: "usdt-gram", label: "USD₮/GRAM (Flagship CPI)", color: "#3955e6", values: replay.series.pools["usdt-gram"] || [], dashed: true },
+    { id: "usdt-tston", label: "USD₮/tsTON (CPI)", color: "#b23a1e", values: replay.series.pools["usdt-tston"] || [], dashed: true },
+  ];
+
+  // Mark hours where agent cumulative value stayed completely flat (sitting out)
+  for (let i = 1; i < replay.series.agent.length; i++) {
+    if (replay.series.agent[i] === replay.series.agent[i - 1]) outIndices.push(i);
   }
-  const rows = breakdown();
-  const n = (x: number) => x.toLocaleString("en-US");
+
+  const usdePool = replay.breakdown.find((b) => b.id === "usde-usdt");
+  const evaaPool = replay.breakdown.find((b) => b.id === "evaa-usdt");
+  const stonPool = replay.breakdown.find((b) => b.id === "ston-usdt");
+
+  // Probability bars sorted highest first
+  const probEntries = Object.entries(replay.now.probs)
+    .map(([arm, p]) => ({
+      arm,
+      label: arm === "out" ? "Sit out (hold tokens)" : poolLabels[arm] || arm,
+      p,
+    }))
+    .sort((a, b) => b.p - a.p);
+
+  const poolChoices = snapshot.pools.map((p) => ({
+    id: p.id,
+    label: p.label,
+    curveLabel: curveShortName(p.curve, p.w0),
+  }));
+
+  const defaultEntryPool = replay.now.arm !== "out" ? replay.now.arm : "usdt-gram";
+  const fmtDate = (sec: number) =>
+    new Date(sec * 1000).toLocaleDateString("en-US", { month: "short", day: "numeric", timeZone: "UTC" });
 
   return (
     <main>
       <header className="top">
-        <a href="#" className="wordmark">Probably</a>
+        <a href="#" className="wordmark">
+          Probably <span className="wordmark-badge">STON.fi V2 + Omniston</span>
+        </a>
         <nav>
           <a href="#replay">Replay</a>
-          <a href="#log">Log</a>
-          <a href="#how">How it decides</a>
-          <a href="#fleet">Fleet</a>
-          <a href="#uniswap">Uniswap</a>
-          <a href={VIDEO} target="_blank" rel="noreferrer">Video</a>
-          {REPO && <a href={REPO} target="_blank" rel="noreferrer">Code</a>}
+          <a href="#omniston">Omniston Live</a>
+          <a href="#decides">How it decides</a>
+          <a href="#scope">Grant Scope</a>
+          <a href="/api/mcp" target="_blank" rel="noreferrer">MCP</a>
         </nav>
       </header>
 
       <section className="hero">
-        <p className="eyebrow rise" style={{ ["--d" as string]: 0 }}>An LP agent for SaucerSwap V2 on Hedera</p>
-        <div className="rise" style={{ ["--d" as string]: 1 }}>
-          <Now initial={now} labels={labels} />
-        </div>
-        <p className="lead rise" style={{ ["--d" as string]: 2 }}>
-          It reads every swap in three SaucerSwap pools, learns which pool and range pays more than just holding the tokens, and moves only when
-          it&apos;s sure. You set the rule.
+        <p className="eyebrow">
+          Option B Grant Prototype · Live STON.fi V2 Data ({snapshot.pools.length} Pools, All 4 V2 Curves)
         </p>
-        <div className="stage rise" style={{ ["--d" as string]: 3 }}>
-          <RuleBox examples={examples} base={base} />
+        <h1 className="h1">
+          <span className="q">Where should your STON.fi liquidity sit this hour?</span>
+          <span className="accent">{nowLabel}</span>
+        </h1>
+        <div className="sure">
+          <span>{Math.round(replay.now.prob * 100)}% sure</span>
+          <span>GRAM ${snapshot.gramPriceUsd.toFixed(4)}</span>
+          <span>Measured V2 move gas ~${snapshot.measuredMoveGasUsd.toFixed(2)}</span>
+          <span>Non-custodial</span>
         </div>
-        <div className="rise" style={{ ["--d" as string]: 4 }}>
-          <Range initial={now} labels={labels} />
-        </div>
+        <p className="lead">
+          Scores 8 live STON.fi V2 pools across CPI, Weighted, and Stableswap curves on real hourly swaps, models active
+          farms and STON.fi&apos;s exact $100 ILP cap, obeys your plain-English rule, and quotes live cross-chain entry
+          through Omniston.
+        </p>
+
+        <RuleTester initial={replay} poolLabels={poolLabels} />
       </section>
 
       <section className="band" id="replay">
         <div className="wrap">
-          <p className="eyebrow">Replay on {n(f.swaps)} real mainnet swaps</p>
-          <h2>Fifteen days it had never seen.</h2>
+          <p className="eyebrow">
+            Out-of-sample replay · {fmtDate(replay.startT)} to {fmtDate(replay.endT)} ({replay.hoursEvaluated} real hours)
+          </p>
+          <h2>Honest pool-vs-hold math on STON.fi V2.</h2>
           <p className="section-lead">
-            Its caution settings were picked on Nov 7 to 19. Then it ran on Nov 19 to Dec 4, deciding each hour with only what it knew at the top of
-            that hour, under the default rule: <q>{file.policy.rule}</q>
+            Warmed up on the prior {replay.warmupHours} hours of real TON mainnet pool data, then evaluated hour by hour
+            under: <q>{replay.policy.rule}</q>
           </p>
+
           <div className="stats">
-            <div className="stat stat-hero"><p className="stat-v">{fmtUsd(f.total)}</p><p className="stat-l">per $1,000 over holding the same tokens</p></div>
-            <div className="stat"><p className="stat-v">{f.moves}</p><p className="stat-l">moves in {f.hours} hours</p></div>
-            <div className="stat"><p className="stat-v">{f.hoursSauce1} h</p><p className="stat-l">in SAUCE/HBAR ±1%; {f.hoursOut} h sitting out after HBAR jumped more than 3%</p></div>
-            <div className="stat"><p className="stat-v">{fmtUsd(f.sweep.testMin, 0)} to {fmtUsd(f.sweep.testMax, 0)}</p><p className="stat-l">across all {f.sweep.settings} caution settings we tried</p></div>
+            <div className="stat stat-hero">
+              <p className={`stat-v ${replay.agentTotalUsd >= 0 ? "pos" : ""}`}>{fmtUsd(replay.agentTotalUsd)}</p>
+              <p className="stat-l">per $1,000 over simply holding the same tokens</p>
+            </div>
+            <div className="stat">
+              <p className="stat-v">{replay.moves}</p>
+              <p className="stat-l">
+                moves in {replay.hoursEvaluated}h ({replay.hoursOut}h sitting out)
+              </p>
+            </div>
+            <div className="stat">
+              <p className="stat-v">{fmtUsd(overtrade.agentTotalUsd)}</p>
+              <p className="stat-l">
+                same pools with a tight 2.5% brake ({overtrade.moves} churn moves destroyed the edge)
+              </p>
+            </div>
+            <div className="stat">
+              <p className="stat-v">4 curves</p>
+              <p className="stat-l">CPI 50/50 · Weighted 25/75 · WStable 25/75 · Stableswap</p>
+            </div>
           </div>
-          <ReplayChart t={chart.t} series={chart.series} outSpans={outSpans} />
-          <p className="note">
-            The best single choice in hindsight, SAUCE/HBAR ±1% the whole time, made {fmtUsd(f.best.total)}. Nobody knew that on Nov 19. The agent
-            found it from swaps alone, paid to move in, and stepped out each time the rule&apos;s 3% brake tripped. Shaded hours: sitting out.
-          </p>
-          <p className="note">
-            Why the picked setting lands on the top number: {f.sweepTies.atMax} of the {f.sweep.settings} settings make the same moves on these
-            days, so they make the same {fmtUsd(f.sweep.testMax)}.{" "}
-            {f.sweepTies.tiedTrainAtMax
-              ? `The ${f.sweepTies.tiedTrain} that tied for best on Nov 7 to 19 were all among them.`
-              : `${f.sweepTies.tiedTrain} settings tied for best on Nov 7 to 19.`}{" "}
-            The worst of the {f.sweep.settings} made {fmtUsd(f.sweep.testMin)}.
-          </p>
+
+          <ReplayChart t={replay.series.t} series={chartSeries} outIndices={outIndices} />
 
           <div className="split">
             <div className="card">
-              <h3>Where the money came from</h3>
-              <p className="card-sub">Per $1,000, Nov 19 to Dec 4. Each range re-centred when the price left it.</p>
+              <h3>Where the money came from (per $1,000)</h3>
+              <p className="card-sub">
+                Live TVL, fee tiers, and operational farm APYs from <code>api.ston.fi</code> combined with real hourly
+                price &amp; volume candles. Click any pool to inspect on STON.fi.
+              </p>
               <div className="table-scroll">
                 <table className="money">
                   <thead>
-                    <tr><th>Range</th><th>Over holding</th><th>Swap fees</th><th>LARI rewards</th><th>Price moves</th><th>Re-centring</th></tr>
+                    <tr>
+                      <th>STON.fi V2 Pool</th>
+                      <th>TVL</th>
+                      <th>Over holding</th>
+                      <th>Swap fees</th>
+                      <th>Farm</th>
+                      <th>ILP</th>
+                      <th>Price moves (IL)</th>
+                      <th>Entry cost</th>
+                    </tr>
                   </thead>
                   <tbody>
-                    {rows.map((r) => (
-                      <tr key={r.id}>
-                        <td>{r.label}</td>
-                        <td data-label="Over holding" className={r.edge >= 0 ? "pos" : "neg"}>{fmtUsd(r.edge)}</td>
-                        <td data-label="Swap fees">{fmtUsd(r.fees)}</td>
-                        <td data-label="LARI rewards">{fmtUsd(r.rewards)}</td>
-                        <td data-label="Price moves">{fmtUsd(r.priceMoves)}</td>
-                        <td data-label="Re-centring">{fmtUsd(-r.cost)}</td>
+                    {replay.breakdown.map((b) => (
+                      <tr key={b.id}>
+                        <td>
+                          <a href={`https://app.ston.fi/pools/${b.address}`} target="_blank" rel="noreferrer">
+                            <strong>{b.label}</strong>
+                          </a>
+                          <span className="pool-sub">
+                            {curveShortName(b.curve, b.w0)} · {b.lpFeeBps}+{b.protocolFeeBps} bps
+                            {b.farmApy > 0 ? ` · Farm ${fmtPct(b.farmApy, 0)}` : ""}
+                            {b.hasIlp ? ` · ILP ≤${b.ilpEffectiveCapPct}%` : ""}
+                          </span>
+                        </td>
+                        <td>{fmtCompactUsd(b.tvlUsd)}</td>
+                        <td className={b.edgeUsd >= 0 ? "pos" : "neg"}>{fmtUsd(b.edgeUsd)}</td>
+                        <td>{fmtUsd(b.feesUsd)}</td>
+                        <td>{b.farmUsd > 0 ? fmtUsd(b.farmUsd) : "$0.00"}</td>
+                        <td>{b.ilpOffsetUsd > 0 ? fmtUsd(b.ilpOffsetUsd) : "$0.00"}</td>
+                        <td className={b.ilUsd < -1 ? "neg" : ""}>{fmtUsd(b.ilUsd)}</td>
+                        <td>{fmtUsd(-b.entryCostUsd)}</td>
                       </tr>
                     ))}
                   </tbody>
                 </table>
               </div>
               <p className="card-foot">
-                LARI is SaucerSwap&apos;s reward program: SAUCE and HBAR paid to liquidity that&apos;s in range, split between pools by published weights.
+                Entry costs use live <code>POST /v1/liquidity_provision/simulate</code> (<code>Arbitrary</code>{" "}
+                single-sided V2 price impact) plus measured V2 gas (~${snapshot.measuredMoveGasUsd.toFixed(2)}).
               </p>
             </div>
+
             <div className="card card-warn">
-              <h3>Hedera&apos;s busiest pool paid its LPs less than they lost.</h3>
-              <p>
-                $1,000 put into HBAR/USDC on Nov 19 and left alone ended at <strong>${f.setAndForget.w1.toFixed(0)}</strong> in a ±1% range and{" "}
-                <strong>${f.setAndForget.w20.toFixed(0)}</strong> in a ±20% range. Holding the same tokens: <strong>${f.hold.toFixed(0)}</strong>.
-              </p>
-              <p>
-                Every HBAR/USDC range lost to holding, from {fmtUsd(f.usdcRange.best)} to {fmtUsd(f.usdcRange.worst)} per $1,000, even after up to $
-                {f.usdcMaxFees.toFixed(0)} in fees. HBAR fell about 30% over the month, and price moves cost more than the fees paid.
-              </p>
+              <h3>Three traps hiding behind STON.fi APY banners.</h3>
+              {usdePool && (
+                <p>
+                  <strong>1. Zero-fee pool ({usdePool.label}):</strong> Holds{" "}
+                  <strong>{fmtCompactUsd(usdePool.tvlUsd)} TVL</strong>, yet its V2 config sets{" "}
+                  <code>lp_fee = 0 bps</code> (100% of the 1 bps fee goes to protocol). LPs earn{" "}
+                  <strong>$0.00</strong> and lose entry gas. Probably skips it automatically.
+                </p>
+              )}
+              {evaaPool && (
+                <p>
+                  <strong>2. High-APY crash trap ({evaaPool.label}):</strong> Flashes{" "}
+                  <strong>{fmtPct(evaaPool.headlineApy30d, 0)} 30d APY</strong> on{" "}
+                  {fmtCompactUsd(evaaPool.tvlUsd)} TVL, while its price fell{" "}
+                  <strong>{evaaPool.periodPriceChangePct}%</strong> ({fmtUsd(evaaPool.ilUsd)} IL per $1,000). Our TVL
+                  filter excludes micro-cap volatility traps.
+                </p>
+              )}
+              {stonPool && (
+                <p>
+                  <strong>3. The $100 ILP cap ({stonPool.label}):</strong> Official Impermanent Loss Protection covers
+                  up to 5.72% IL on <code>STON/USD₮ V2</code> only — capped at <strong>$100/user/month</strong>. At
+                  $1,000 it reimbursed {fmtUsd(stonPool.ilpOffsetUsd)}, but try the <em>$5,000 preset</em> above: the
+                  effective cap drops to <strong>2.00%</strong> and Probably advises sitting out.
+                </p>
+              )}
             </div>
           </div>
         </div>
       </section>
 
-      <section className="wrap" id="log">
-        <p className="eyebrow">Decision log on Hedera Consensus Service</p>
-        <h2>Every hour, on the record.</h2>
+      <section className="wrap" id="omniston">
+        <p className="eyebrow">Live @ston-fi/omniston-sdk + STON.fi V2 Simulation</p>
+        <h2>Fund any STON.fi pool from TON, Base, Arbitrum, or TRON.</h2>
         <p className="section-lead">
-          At the top of each hour the agent decides from the swaps so far, places that decision on SaucerSwap testnet, then writes what it did
-          and why, with links to the transactions, to a public Hedera topic while that hour is still running. The network sets the timestamp, so the track record can&apos;t be edited or cherry-picked later.
+          Users holding USDC on EVM or USDT on TRON shouldn&apos;t have to bridge manually just to enter a STON.fi pool.
+          Test a live Omniston RFQ quote (<code>wss://omni-ws.ston.fi</code>) chained directly into STON.fi V2
+          single-sided liquidity simulation below.
         </p>
-        <div className="log-grid">
-          <SureBars initial={now} labels={labels} />
-          <DecisionLog replay={replayLog()} labels={labels} />
-        </div>
+
+        <OmnistonEntry pools={poolChoices} defaultPoolId={defaultEntryPool} />
       </section>
 
-      <section className="band" id="how">
+      <section className="band" id="decides">
         <div className="wrap">
-          <p className="eyebrow">How it decides</p>
-          <h2>Five steps, every hour.</h2>
-          {/* The five steps light up in order once, the way they run every hour. */}
-          <InView as="ol" className="steps" amount={0.35}>
-            <li style={{ ["--i" as string]: 0 }}>
-              <h3>Score every range</h3>
-              <p>Each real swap in HBAR/USDC, SAUCE/HBAR and HBARX/HBAR is played against 15 positions: 3 pools, 5 widths each. A position earns swap fees and LARI rewards and loses what price moves cost, compared with holding the same tokens.</p>
-            </li>
-            <li style={{ ["--i" as string]: 1 }}>
-              <h3>Keep a belief</h3>
-              <p>For each of the 15, a running average of what it earned per hour and how unsure that average is. Older hours fade by 1% an hour, so it notices when a pool stops paying.</p>
-            </li>
-            <li style={{ ["--i" as string]: 2 }}>
-              <h3>Ask how sure</h3>
-              <p>
-                It draws from those beliefs 4,000 times and counts how often each place comes out best, sitting out included. That count is the
-                percentage it shows you. It&apos;s about the average hour, not every hour: in the replay, single hours in SAUCE/HBAR ±1% ran from{" "}
-                {fmtUsd(f.hourly.min)} to {fmtUsd(f.hourly.max)} per $1,000, and {f.hourly.below} of its {f.hourly.hours} hours there lost to holding.
+          <p className="eyebrow">Belief engine + 6-check safety gate</p>
+          <h2>How Probably decides every hour.</h2>
+          <p className="section-lead">
+            For each pool, a discounted Gaussian belief tracks recent hourly edge over holding (half-life ~23h). 2,000
+            seeded Monte Carlo draws estimate the probability each pool beats holding — and all 6 safety checks must
+            pass before suggesting a move.
+          </p>
+
+          <div className="log-grid">
+            <div className="card sure-bars">
+              <p className="k">Current probability of being best</p>
+              <ul>
+                {probEntries.map((e) => (
+                  <li key={e.arm} className={e.arm === replay.now.arm ? "is-held" : ""}>
+                    <span className="sb-name">
+                      <span>{e.label}</span>
+                    </span>
+                    <div className="sb-bar">
+                      <span style={{ width: `${Math.max(1, Math.round(e.p * 100))}%` }} />
+                    </div>
+                    <span className="sb-p">{(e.p * 100).toFixed(1)}%</span>
+                  </li>
+                ))}
+              </ul>
+
+              <p className="k" style={{ marginTop: 22 }}>
+                6-check safety gate (latest hour)
               </p>
-            </li>
-            <li style={{ ["--i" as string]: 3 }}>
-              <h3>Check before moving</h3>
-              <p>It moves only if six checks pass: {file.tuning.minHours} hours of evidence, at least {Math.round(file.tuning.confidence * 100)}% sure, pays back within {file.tuning.horizonH} hours, {file.tuning.cooldownH} hours since the last move, under your daily limit, and a calm enough market for your rule.</p>
-            </li>
-            <li style={{ ["--i" as string]: 4 }}>
-              <h3>Act, then write it down</h3>
-              <p>Its testnet account holds the chosen pool and range on SaucerSwap V2 with a 20 HBAR position, closing and minting real positions when it moves. Then the decision, its probability, the checks, the reason and the transactions go to a Hedera topic minutes into the hour. When your rule forces a move, the reason quotes your rule.</p>
-            </li>
-          </InView>
+              <ul className="checks-list">
+                {replay.now.checks.map((c) => (
+                  <li key={c.name}>
+                    <span className={`chk-icon ${c.passed ? "chk-pass" : "chk-fail"}`}>
+                      {c.passed ? "PASS" : "STOP"}
+                    </span>
+                    <div>
+                      <strong>{c.name}</strong>
+                      <div style={{ fontSize: 13, color: "var(--ink-soft)" }}>{c.detail}</div>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </div>
+
+            <div className="card">
+              <p className="k">Recent hourly decision log (most recent first)</p>
+              <ol className="log-list">
+                {replay.recentLog.slice(0, 20).map((row) => (
+                  <li key={row.t}>
+                    <div className="log-meta">
+                      <span>{new Date(row.t * 1000).toUTCString().slice(5, 22)} UTC</span>
+                      <span
+                        className={`tag ${
+                          row.action === "move" ? "tag-good" : row.action === "sit_out" ? "tag-bad" : ""
+                        }`}
+                      >
+                        {row.action}
+                      </span>
+                      <span>{row.arm === "out" ? "Sit out" : poolLabels[row.arm] || row.arm}</span>
+                      <span>{Math.round(row.prob * 100)}% sure</span>
+                      <span>cum {fmtUsd(row.cumEdgeUsd)}</span>
+                    </div>
+                    <p className="log-why">{row.reason}</p>
+                  </li>
+                ))}
+              </ol>
+            </div>
+          </div>
         </div>
       </section>
 
-      <section className="wrap" id="honest">
-        <div>
-        <p className="eyebrow">What it does, and what it doesn&apos;t</p>
-        <h2>The honest version.</h2>
-        <div className="dd card">
+      <section className="wrap" id="scope">
+        <p className="eyebrow">Transparency · Option B Prototype vs. Grant Milestones</p>
+        <h2>What is live today vs. what the grant funds.</h2>
+        <div className="card dd">
           <div>
-            <h3 className="dd-h dd-yes">Does</h3>
+            <span className="tag tag-good">Live right now in this prototype</span>
             <ul>
-              <li><strong>Learns from every real swap.</strong> {n(file.pools[0].swaps)} HBAR/USDC, {n(file.pools[1].swaps)} SAUCE/HBAR and {n(file.pools[2].swaps)} HBARX/HBAR swaps from Hedera mainnet, read from the public mirror node.</li>
-              <li><strong>Says how sure it is.</strong> Every decision carries a probability and the checks it passed or failed.</li>
-              <li><strong>Puts your rule first.</strong> Pool limits, range limits, the price-move brake and &quot;always stay in&quot; override anything it believes.</li>
-              <li><strong>Acts on testnet, every hour.</strong> Its own account, <a href={hashscanAccount(AGENT_ACCOUNT)} target="_blank" rel="noreferrer">{AGENT_ACCOUNT}</a>, holds the chosen pool and range on SaucerSwap V2 testnet, and each move closes and mints real V2 positions.</li>
-              <li><strong>Logs before it knows.</strong> Each decision reaches Hedera while its hour is still running, so the record can&apos;t be picked afterwards.</li>
-              {identity.agentId !== null && identity.registry && (
-                <li>
-                  <strong>Has an on-chain identity.</strong> It is{" "}
-                  <a href={identity.txs?.[0] ? hashscanTx(identity.txs[0]) : `https://hashscan.io/testnet/contract/${identity.registry}`} target="_blank" rel="noreferrer">
-                    agent #{identity.agentId}
-                  </a>{" "}
-                  in the ERC-8004 identity registry on Hedera testnet, owned by its own account, with its{" "}
-                  <a href="/agent-registration.json">registration file</a> and its decision log in its records.
-                </li>
-              )}
-              <li><strong>Pays measured fees.</strong> Each move in the replay pays the pool fee on the tokens swapped plus ${file.costs.gasPerMoveUsd.toFixed(2)} in network fees, measured on testnet: close, unwrap, swap and open, with SaucerSwap&apos;s $0.05 mint fee.</li>
+              <li>
+                <strong>Real STON.fi V2 data &amp; all 4 curves</strong>
+                Live TVL, fee bps, active farms, and V2 single-sided simulation from <code>api.ston.fi</code> paired
+                with 360 hours of real TON mainnet OHLCV candles.
+              </li>
+              <li>
+                <strong>Live Omniston RFQ quotes (4 chains)</strong>
+                Real WebSocket quotes from <code>wss://omni-ws.ston.fi</code> via <code>@ston-fi/omniston-sdk</code>{" "}
+                covering TON, Base, Arbitrum, and TRON TRC-20.
+              </li>
+              <li>
+                <strong>Interactive plain-English rule engine + MCP</strong>
+                Deterministic guardrail parser, exact $100 STON/USD₮ ILP cap math, and a live read-only JSON-RPC 2.0 MCP
+                endpoint at <code>/api/mcp</code>.
+              </li>
             </ul>
           </div>
+
           <div>
-            <h3 className="dd-h dd-no">Doesn&apos;t</h3>
+            <span className="tag tag-teal">Funded by STON.fi Builder Grant (M1–M3)</span>
             <ul>
-              <li><strong>Hold or move your money.</strong> The $1,000 is simulated on real mainnet swaps, and the testnet position uses test HBAR. There is no wallet to connect.</li>
-              <li><strong>Trade on mainnet.</strong> That would need your own key and your own decision. Testnet pools have their own prices and few swaps, so the testnet position shows the actions, not the earnings.</li>
-              <li><strong>Count SAUCE&apos;s own price risk.</strong> Scores compare a position with holding the same tokens. If SAUCE falls, holding SAUCE falls too, and that loss isn&apos;t in these numbers.</li>
-              <li><strong>Know next epoch&apos;s rewards.</strong> LARI weights change every two weeks. The replay uses each epoch&apos;s published weights; epoch 80&apos;s PRSM rewards aren&apos;t counted.</li>
+              <li>
+                <strong>M1: Telegram Mini App + continuous live indexer</strong>
+                Automated hourly STON.fi V2 swap/price ingestion, TonConnect read-only LP position auditing, and native
+                Telegram WebApp UX.
+              </li>
+              <li>
+                <strong>M2: One-tap non-custodial execution</strong>
+                <code>@ston-fi/sdk</code> (<code>dexFactory</code>) single-sided V2 deposits/withdrawals via TonConnect
+                plus Omniston cross-chain order execution + <code>orderTrack()</code> with native{" "}
+                <code>integratorFeeUnits</code>.
+              </li>
+              <li>
+                <strong>M3: Telegram guardrail alert bot + open-source release</strong>
+                Scheduled rule notifications with 1-tap Mini App deep-links, documented MCP schemas, CI tests, and
+                public MIT repo.
+              </li>
             </ul>
           </div>
         </div>
-        </div>
-      </section>
-
-      {/* The other two tracks come after the Hedera story. The fleet renders only once it's on ENS. */}
-      <Fleet labels={labels} />
-
-      <section className="wrap" id="uniswap">
-        <Uniswap repo={REPO} />
       </section>
 
       <footer className="foot">
         <div className="wrap foot-grid">
           <div>
-            <p className="wordmark">Probably</p>
-            <p className="foot-note">Not financial advice. Every number here is computed from public Hedera data and can be re-run from the code.</p>
+            <p className="wordmark">Probably for STON.fi</p>
+            <p style={{ marginTop: 8 }}>
+              Non-custodial LP advisor prototype built for the STON.fi Grants for Builders application. Never holds user
+              keys or funds.
+            </p>
           </div>
           <div>
-            <p className="k">Sources</p>
+            <p className="k">Prior live proof</p>
             <ul>
-              <li><a href="https://mainnet-public.mirrornode.hedera.com/api/v1/contracts/0.0.3964804/results/logs?limit=5" target="_blank" rel="noreferrer">Hedera mirror node: swap events</a></li>
-              <li><a href="https://api.saucerswap.finance/v2/rewards" target="_blank" rel="noreferrer">SaucerSwap API: LARI budgets and weights</a></li>
-              <li><a href={hashscanAccount(AGENT_ACCOUNT)} target="_blank" rel="noreferrer">The agent&apos;s testnet account</a> and <a href={hashscanTopic(DEFAULT_TOPIC)} target="_blank" rel="noreferrer">its decision log</a> on HashScan</li>
-              <li>Rules read by Claude (Anthropic) into checked settings</li>
-              <li><a href={VIDEO} target="_blank" rel="noreferrer">The 2:37 video</a></li>
-              {REPO && <li><a href={REPO} target="_blank" rel="noreferrer">Code</a></li>}
+              <li>
+                <a href={PRIOR_PROOF} target="_blank" rel="noreferrer">
+                  Probably v1 (Hedera/Uniswap live app)
+                </a>
+              </li>
+              <li>
+                <a href={PRIOR_REPO} target="_blank" rel="noreferrer">
+                  github.com/Sanchay117/probably-lp-agent
+                </a>
+              </li>
             </ul>
           </div>
           <div>
-            <p className="k">Data</p>
-            <p className="foot-note">
-              Swaps {new Date(file.window.start * 1000).toISOString().slice(0, 10)} to {new Date(file.window.end * 1000).toISOString().slice(0, 10)}. Pools{" "}
-              {file.pools.map((p) => `${p.name} ${p.contractId}`).join(", ")}.
-            </p>
+            <p className="k">Live APIs used</p>
+            <ul>
+              <li>STON.fi API (<code>api.ston.fi/v1/*</code>)</li>
+              <li>Omniston RFQ (<code>wss://omni-ws.ston.fi</code>)</li>
+              <li>Read-only MCP (<code>/api/mcp</code>)</li>
+            </ul>
           </div>
         </div>
       </footer>
